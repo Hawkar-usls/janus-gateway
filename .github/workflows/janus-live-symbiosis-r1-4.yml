@@ -1,0 +1,65 @@
+name: JANUS Live Symbiosis R1.4 - bounded session lifecycle
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-4.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential autoconf automake libtool pkg-config libglib2.0-dev zlib1g-dev libjansson-dev libconfig-dev libnice-dev libssl-dev libsrtp2-dev libmicrohttpd-dev libwebsockets-dev libusrsctp-dev libopus-dev libogg-dev libcurl4-openssl-dev
+      - name: Build and install
+        run: |
+          ./autogen.sh
+          ./configure --prefix="$RUNNER_TEMP/janus" --disable-docs
+          make -j2
+          make install
+          make configs
+      - name: Bounded real session lifecycle and recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          prefix="$RUNNER_TEMP/janus"
+          admin="$(openssl rand -hex 32)"
+          echo "::add-mask::$admin"
+          export JANUS_TEST_ADMIN="$admin" JANUS_TEST_PREFIX="$prefix"
+          conf="$prefix/etc/janus"
+          sed -i -E "s/^[[:space:]]*admin_secret[[:space:]]*=.*/  admin_secret = \"$admin\"/" "$conf/janus.jcfg"
+          grep -q "admin_secret = \"$admin\"" "$conf/janus.jcfg" || exit 1
+          cat > "$conf/janus.transport.http.jcfg" <<'CONF'
+          general: {
+            base_path = "/janus"
+            http = true
+            port = 8088
+            ip = "127.0.0.1"
+            https = false
+          }
+          admin: {
+            admin_base_path = "/admin"
+            admin_http = true
+            admin_port = 7088
+            admin_ip = "127.0.0.1"
+            admin_https = false
+          }
+          CONF
+          python3 janus_integration/gateway_r14_lifecycle.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gateway-r14-audit-events
+          path: gateway-r14-events.jsonl
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Publish scope
+        if: always()
+        run: |
+          echo 'Local single-controller test only; no public host, production quota, native organ calls or media reconnection claim.' >> "$GITHUB_STEP_SUMMARY"

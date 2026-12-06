@@ -1,0 +1,41 @@
+name: JANUS R1.7.2 - elastic text transport preflight
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-7-2.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  transport:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 57eedfe3b26bc07d798ddab816ced5b2921dcee5
+          path: brain
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify existing resource scope and test local transport
+        run: |
+          git -C brain fetch --no-tags origin refs/heads/pantheon/rowan-global-ledger
+          git -C brain show FETCH_HEAD:pantheon/ROWAN_GLOBAL.json > rowan.json
+          git -C brain rev-parse FETCH_HEAD > rowan-commit.txt
+          python -m pip install --disable-pip-version-check websockets==15.0.1
+          export PYTHONPATH="$PWD/brain"
+          python janus_integration/gateway_r172_elastic_transport.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gateway-r172-local-preflight
+          path: |
+            gateway-r172-report.json
+            rowan-commit.txt
+          if-no-files-found: error
+          retention-days: 30

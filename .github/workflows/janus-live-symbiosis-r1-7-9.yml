@@ -1,0 +1,149 @@
+name: JANUS R1.7.9 - selective G2 plasticity
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-7-9.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gateway-metabolism-history
+  cancel-in-progress: false
+jobs:
+  learn:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      report_sha: ${{ steps.exam.outputs.report_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require completed prior archive exam
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/Hawkar-usls/janus-gateway/actions/runs/47715399193 > prior.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open("prior.json"))
+          assert d["head_sha"]=="47406c36ac8efa360bc5592c8dbff9c40ce2f2f6" and d["status"]=="completed" and d["conclusion"]=="success"
+          print("PASS prior completed workflow identity verified")
+          PY
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: f40ae61237e1f97d73bd664dee13547f3361e2e6
+          path: brain
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 890a69e7b9abd8fd0886515490b4f237ada05dcf
+          path: original-model
+          sparse-checkout: |
+            models/gen0002
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install --disable-pip-version-check torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --disable-pip-version-check transformers==4.48.3 peft==0.13.2 safetensors==0.5.3 aiortc==1.14.0 aiohttp numpy==1.26.4
+      - name: Train candidate LoRA and examine retention
+        id: exam
+        env:
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          TOKENIZERS_PARALLELISM: 'false'
+          OMP_NUM_THREADS: '4'
+        run: |
+          export PYTHONPATH="$PWD/brain"
+          export HISTORY_COMMIT="$(git -C history rev-parse HEAD)"
+          test -f history/metabolism-history/47715399193.json
+          python -m py_compile janus_integration/gateway_r179_plasticity.py
+          python janus_integration/gateway_r179_plasticity.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r179-plasticity-evidence
+          path: |
+            r179-report.json
+            r179-candidate/adapter_model.safetensors
+            r179-candidate/adapter_config.json
+          if-no-files-found: error
+          retention-days: 30
+  archive:
+    needs: learn
+    if: github.ref == 'refs/heads/janus-live-symbiosis-r1' && github.event_name == 'push' && github.run_attempt == 1
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+      - uses: actions/download-artifact@v4
+        with:
+          name: r179-plasticity-evidence
+          path: ${{ runner.temp }}/r179
+      - name: Verify candidate and persist isolated weights with exam evidence
+        working-directory: history
+        env:
+          REPORT_SHA: ${{ needs.learn.outputs.report_sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,math,os,re,struct
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          src=Path(os.environ["RUNNER_TEMP"])/"r179"
+          def read(p,limit):
+              assert p.is_file() and not p.is_symlink() and 0<p.stat().st_size<=limit
+              return p.read_bytes()
+          raw=read(src/"r179-report.json",131072)
+          assert sha(raw)==os.environ["REPORT_SHA"]
+          d=json.loads(raw)
+          assert d["schema"]=="janus.gateway.r179.selective_plasticity.v1" and d["run"]==os.environ["GITHUB_RUN_ID"] and d["head"]==os.environ["GITHUB_SHA"] and d["attempt"]=="1"
+          assert d["provider_compute_calls"]==0 and d["production_authority"] is False
+          assert d["history_sha256"]==[sha(Path("metabolism-history",r+".json").read_bytes()) for r in ("47715012851","47715399193")]
+          assert d["original_adapter_tensor_sha256"]!=d["candidate_adapter_tensor_sha256"] and d["train_steps"]==12
+          assert len(d["losses"])==12 and all(math.isfinite(x) for x in d["losses"])
+          w=read(src/"r179-candidate/adapter_model.safetensors",5*1024*1024)
+          c=read(src/"r179-candidate/adapter_config.json",65536)
+          assert sha(w)==d["candidate_weights_sha256"] and sha(c)==d["candidate_config_sha256"]
+          cfg=json.loads(c);assert cfg["peft_type"]=="LORA" and cfg["r"]==4 and set(cfg["target_modules"])=={"q_proj","v_proj"}
+          n=struct.unpack("<Q",w[:8])[0];assert 0<n<=65536 and n+8<len(w)
+          hdr=json.loads(w[8:8+n]);tensors=[(k,v) for k,v in hdr.items() if k!="__metadata__"]
+          assert tensors and all("lora_A" in k or "lora_B" in k for k,v in tensors)
+          assert all(0<=v["data_offsets"][0]<v["data_offsets"][1]<=len(w)-8-n for k,v in tensors)
+          for k in ("baseline","candidate","compact"):
+              rows=d[k];assert len(rows)==12 and len({r["id"] for r in rows})==12
+              assert all(type(r["exact_pass"]) is bool and r["group"] in ("translation","retention") and 0<=r["generated_tokens"]<=r["budget"] and math.isfinite(r["cpu_s"]) and r["cpu_s"]>=0 for r in rows)
+          a,b,crows=[d[k] for k in ("baseline","candidate","compact")]
+          assert [r["id"] for r in a]==[r["id"] for r in b]==[r["id"] for r in crows]
+          reg=sum(x["exact_pass"] and not y["exact_pass"] for x,y in zip(a,b) if x["group"]=="retention")
+          gain=sum(r["exact_pass"] for r in b if r["group"]=="translation")-sum(r["exact_pass"] for r in a if r["group"]=="translation")
+          assert d["semantic_gate"]==(gain>=1 and reg==0)
+          assert d["decision"]==("CANDIDATE_REVIEW" if d["semantic_gate"] else "HOLD_NO_PROVEN_GAIN")
+          target=Path("metabolism-history")/(d["run"]+"-candidate")
+          target.mkdir(exist_ok=False)
+          for name,data in (("report.json",raw),("adapter_config.json",c),("adapter_model.safetensors",w)):
+              with (target/name).open("xb") as f:f.write(data)
+          print("PASS candidate weights and retained evidence validated")
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "metabolism-history/${GITHUB_RUN_ID}-candidate/"
+          git commit -m "Archive isolated R1.7.9 candidate ${GITHUB_RUN_ID}"
+          git push origin HEAD:refs/heads/janus/metabolism-history
+          test "$(git ls-remote origin refs/heads/janus/metabolism-history | cut -f1)" = "$(git rev-parse HEAD)"
+          echo 'PASS isolated candidate history commit verified'

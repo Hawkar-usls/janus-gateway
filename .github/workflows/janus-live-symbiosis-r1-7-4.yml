@@ -1,0 +1,80 @@
+name: JANUS R1.7.4 - interruption and cross-VM awakening recovery
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-7-4.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: gateway-r174-homeostasis
+  cancel-in-progress: false
+jobs:
+  producer:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      manifest_sha: ${{ steps.exam.outputs.manifest_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: f40ae61237e1f97d73bd664dee13547f3361e2e6
+          path: brain
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 890a69e7b9abd8fd0886515490b4f237ada05dcf
+          path: original-model
+          sparse-checkout: |
+            models/gen0002
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          python -m pip install --disable-pip-version-check torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --disable-pip-version-check transformers==4.48.3 peft==0.13.2 safetensors==0.5.3 aiortc==1.14.0 aiohttp
+      - name: Execute one real generation and one loaded-worker interruption
+        id: exam
+        env:
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          TOKENIZERS_PARALLELISM: 'false'
+          OMP_NUM_THREADS: '4'
+        run: python janus_integration/gateway_r174_homeostasis.py producer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r174-experience
+          path: |
+            history.sqlite
+            manifest.json
+          if-no-files-found: error
+          retention-days: 30
+  consumer:
+    needs: producer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: r174-experience
+          path: .
+      - name: Recover on different VM without loading model
+        env:
+          MANIFEST_SHA: ${{ needs.producer.outputs.manifest_sha }}
+        run: python3 janus_integration/gateway_r174_homeostasis.py consumer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r174-recovery-receipt
+          path: gateway-r174-report.json
+          if-no-files-found: error
+          retention-days: 30

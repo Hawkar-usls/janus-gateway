@@ -1,0 +1,118 @@
+name: JANUS R1.7.6 - self-calibrating metabolism
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-7-6.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: gateway-metabolism-history
+  cancel-in-progress: false
+jobs:
+  calibrate:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      report_sha: ${{ steps.exam.outputs.report_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: f40ae61237e1f97d73bd664dee13547f3361e2e6
+          path: brain
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 890a69e7b9abd8fd0886515490b4f237ada05dcf
+          path: original-model
+          sparse-checkout: |
+            models/gen0002
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          python -m pip install --disable-pip-version-check torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --disable-pip-version-check transformers==4.48.3 peft==0.13.2 safetensors==0.5.3 aiortc==1.14.0 aiohttp numpy==1.26.4
+      - name: Fit calibrate and execute actual G2 routes
+        id: exam
+        env:
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          TOKENIZERS_PARALLELISM: 'false'
+          OMP_NUM_THREADS: '4'
+        run: |
+          export PYTHONPATH="$PWD/brain"
+          python -m py_compile janus_integration/gateway_r176_calibration.py
+          python janus_integration/gateway_r176_calibration.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r176-measurements
+          path: r176-report.json
+          if-no-files-found: error
+          retention-days: 30
+  archive:
+    needs: calibrate
+    if: github.ref == 'refs/heads/janus-live-symbiosis-r1' && github.event_name == 'push' && github.run_attempt == 1
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+      - uses: actions/download-artifact@v4
+        with:
+          name: r176-measurements
+          path: ${{ runner.temp }}/metabolism-evidence
+      - name: Validate and append measured public evidence only
+        working-directory: history
+        env:
+          REPORT_SHA: ${{ needs.calibrate.outputs.report_sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,math,os,re
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          src=Path(os.environ["RUNNER_TEMP"])/"metabolism-evidence/r176-report.json"
+          assert src.is_file() and not src.is_symlink() and src.stat().st_size<=65536
+          raw=src.read_bytes()
+          assert sha(raw)==os.environ["REPORT_SHA"]
+          d=json.loads(raw)
+          assert d["schema"]=="janus.gateway.r176.measurements.v1"
+          assert d["run"]==os.environ["GITHUB_RUN_ID"] and d["attempt"]=="1" and d["head"]==os.environ["GITHUB_SHA"]
+          assert d["provider_compute_calls"]==0 and d["production_authority"] is False
+          assert len(d["train"])==9 and len(d["calibration"])==4 and len(d["heldout"])==3
+          def row(r):
+              keys=("id","prompt_sha256","input_tokens","budget","generated_tokens","cpu_s","wall_s","rss_before_kib","rss_after_kib","peak_process_rss_kib","exact_pass")
+              assert re.fullmatch("[a-h]",r["id"]) and re.fullmatch("[a-f0-9]{64}",r["prompt_sha256"])
+              assert type(r["exact_pass"]) is bool
+              assert r["budget"] in (8,16,32) and 0<=r["generated_tokens"]<=r["budget"]
+              assert all(type(r[k]) in (int,float) and math.isfinite(r[k]) and r[k]>=0 for k in keys[2:-1])
+              return dict({k:r[k] for k in keys},raw_sha256=sha(r["raw_text"].encode()))
+          train=[row(r) for r in d["train"]]
+          cal=[row(r) for r in d["calibration"]]
+          held=[{"id":r["id"],"selected_budget":r["selected_budget"],"forecast_cpu_s":r["forecast_cpu_s"],"adaptive":row(r["adaptive"]) if r["adaptive"] else None,"fixed":row(r["fixed"])} for r in d["heldout"]]
+          assert {r["id"] for r in train}=={"a","b","c"} and {r["id"] for r in cal}=={"d","e"} and {r["id"] for r in held}=={"f","g","h"}
+          assert all(type(v) in (int,float) and math.isfinite(v) and v>=0 for v in d["metrics"].values())
+          evidence={"schema":"janus.metabolism.history.v1","run":d["run"],"head":d["head"],"source_report_sha256":sha(raw),"policy":d["policy"],"policy_sha256":d["policy_sha256"],"train":train,"calibration":cal,"heldout":held,"metrics":d["metrics"],"provider_compute_calls":0,"production_authority":False}
+          target=Path("metabolism-history")/(d["run"]+".json")
+          target.parent.mkdir(exist_ok=True)
+          with target.open("x") as f:json.dump(evidence,f,ensure_ascii=False,indent=2,allow_nan=False);f.write("\n")
+          print("PASS validated append-only measurement receipt")
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "metabolism-history/${GITHUB_RUN_ID}.json"
+          git commit -m "Archive R1.7.6 measurements ${GITHUB_RUN_ID}"
+          git push origin HEAD:refs/heads/janus/metabolism-history
+          test "$(git ls-remote origin refs/heads/janus/metabolism-history | cut -f1)" = "$(git rev-parse HEAD)"
+          echo 'PASS durable Git history commit verified'

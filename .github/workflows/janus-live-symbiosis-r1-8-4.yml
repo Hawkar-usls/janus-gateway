@@ -1,0 +1,149 @@
+name: JANUS R1.8.4 - semantic decoding intelligence
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-8-4.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gateway-metabolism-history
+  cancel-in-progress: false
+jobs:
+  learn:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      report_sha: ${{ steps.exam.outputs.report_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require completed prior archive exam
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/Hawkar-usls/janus-gateway/actions/runs/47717890634 > prior.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open("prior.json"))
+          assert d["head_sha"]=="0d92d716466753b14872ed5d2039f29babfe817e" and d["status"]=="completed"
+          print("PASS prior completed workflow identity verified")
+          PY
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: f40ae61237e1f97d73bd664dee13547f3361e2e6
+          path: brain
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 890a69e7b9abd8fd0886515490b4f237ada05dcf
+          path: original-model
+          sparse-checkout: |
+            models/gen0002
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install --disable-pip-version-check torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --disable-pip-version-check transformers==4.48.3 peft==0.13.2 safetensors==0.5.3 aiortc==1.14.0 aiohttp numpy==1.26.4
+      - name: Compare matched-context decoding and controlled activation interventions
+        id: exam
+        env:
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          TOKENIZERS_PARALLELISM: 'false'
+          OMP_NUM_THREADS: '4'
+        run: |
+          export PYTHONPATH="$PWD/brain"
+          export HISTORY_COMMIT="$(git -C history rev-parse HEAD)"
+          test -f prior.json
+          python -m py_compile janus_integration/gateway_r184_decoding.py
+          python janus_integration/gateway_r184_decoding.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r184-decoding-evidence
+          path: r184-report.json
+          if-no-files-found: error
+          retention-days: 30
+  archive:
+    needs: learn
+    if: github.ref == 'refs/heads/janus-live-symbiosis-r1' && github.event_name == 'push' && github.run_attempt == 1
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+      - uses: actions/download-artifact@v4
+        with:
+          name: r184-decoding-evidence
+          path: ${{ runner.temp }}/r184
+      - name: Verify intervention evidence and archive
+        working-directory: history
+        env:
+          REPORT_SHA: ${{ needs.learn.outputs.report_sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,math,os,unicodedata
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def norm(x):return unicodedata.normalize("NFC",x.strip().casefold())
+          src=Path(os.environ["RUNNER_TEMP"])/"r184/r184-report.json"
+          assert src.is_file() and not src.is_symlink() and 0<src.stat().st_size<=131072
+          raw=src.read_bytes();assert sha(raw)==os.environ["REPORT_SHA"]
+          d=json.loads(raw)
+          assert d["schema"]=="janus.gateway.r184.decoding.v1" and d["run"]==os.environ["GITHUB_RUN_ID"] and d["head"]==os.environ["GITHUB_SHA"] and d["attempt"]=="1"
+          assert d["decision"]=="DIAGNOSTIC_ONLY" and d["production_authority"] is False and d["provider_compute_calls"]==0
+          p=Path("metabolism-history/47717577027-candidate/report.json").read_bytes()
+          h=Path("metabolism-history/47717890634-representation.json").read_bytes()
+          q=json.loads(p)
+          assert d["parent_run"]=="47717577027" and d["parent_report_sha256"]==sha(p) and d["representation_sha256"]==sha(h)
+          assert d["parent_adapter_tensor_sha256"]==q["candidate_adapter_tensor_sha256"] and d["base_parameter_sha256"]==q["base_parameter_sha256"]
+          assert d["layer_intervention"]==16 and len(d["rows"])==16
+          labels={"pupil":["ученик","зрачок"],"date":["дата","финик"],"jam":["варенье","затор"],"mole":["крот","родинка"]}
+          rows=d["rows"];assert [r["id"] for r in rows]==[l+"-"+str(j) for l in labels for j in range(4)]
+          assert len({r["prompt_sha256"] for r in rows})==16
+          for r in rows:
+              l,j=r["id"].split("-");i=int(j)//2
+              assert r["sense"]==i and r["labels"]==labels[l]
+              assert r["free_correct"]==(norm(r["raw"])==norm(labels[l][i]))
+              s=r["scores"];assert len(s)==2
+              assert all(t["tokens"]>0 and math.isclose(t["sum"],t["mean"]*t["tokens"],abs_tol=1e-5) for t in s)
+              assert r["forced_mean_correct"]==(s[i]["mean"]>s[1-i]["mean"])
+              assert r["forced_sum_correct"]==(s[i]["sum"]>s[1-i]["sum"])
+              assert len(r["opposite_similarity"])==2
+              assert set(r["patch_margins"])=={"sham","same","opposite"}
+              assert abs(r["patch_margins"]["sham"]-r["base_margin"])<.001
+              assert all(math.isfinite(x) for x in [r["base_margin"],r["same_similarity"],*r["opposite_similarity"],*r["patch_margins"].values()])
+          per=[]
+          for l in labels:
+              rr=[r for r in rows if r["id"].startswith(l+"-")]
+              per.append({"lemma":l,"contexts":len(rr),"free_correct":sum(r["free_correct"] for r in rr),"forced_mean_correct":sum(r["forced_mean_correct"] for r in rr),"forced_sum_correct":sum(r["forced_sum_correct"] for r in rr),"similarity_correct":sum(r["same_similarity"]>s for r in rr for s in r["opposite_similarity"]),"opposite_lower_than_same":sum(r["patch_margins"]["opposite"]<r["patch_margins"]["same"] for r in rr),"opposite_flip":sum(r["base_margin"]>0 and r["patch_margins"]["opposite"]<0 for r in rr)})
+          assert per==d["per_lemma"]
+          assert d["metrics"]=={k:sum(r[k] for r in per) for k in ("contexts","free_correct","forced_mean_correct","forced_sum_correct","similarity_correct","opposite_lower_than_same","opposite_flip")}
+          dst=Path("metabolism-history")/(d["run"]+"-decoding.json")
+          with dst.open("xb") as f:f.write(raw)
+          print("PASS decoding and intervention metrics recomputed")
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "metabolism-history/${GITHUB_RUN_ID}-decoding.json"
+          git commit -m "Archive R1.8.4 decoding evidence ${GITHUB_RUN_ID}"
+          git push origin HEAD:refs/heads/janus/metabolism-history
+          test "$(git ls-remote origin refs/heads/janus/metabolism-history | cut -f1)" = "$(git rev-parse HEAD)"
+          echo 'PASS durable decoding history verified'

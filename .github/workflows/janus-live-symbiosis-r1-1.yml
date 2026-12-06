@@ -1,0 +1,162 @@
+name: JANUS Live Symbiosis R1.1 - WebRTC transport
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-1.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential autoconf automake libtool pkg-config libglib2.0-dev zlib1g-dev libjansson-dev libconfig-dev libnice-dev libssl-dev libsrtp2-dev libmicrohttpd-dev libwebsockets-dev libusrsctp-dev libopus-dev libogg-dev libcurl4-openssl-dev
+      - name: Build and install
+        run: |
+          ./autogen.sh
+          ./configure --prefix="$RUNNER_TEMP/janus" --disable-docs
+          make -j2
+          make install
+          make configs
+      - name: Install isolated test client
+        run: |
+          python3 -m venv "$RUNNER_TEMP/webrtc-client"
+          "$RUNNER_TEMP/webrtc-client/bin/pip" install aiortc==1.14.0 aiohttp
+      - name: Authenticated WebRTC media and data echo
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/janus"
+          secret="$(openssl rand -hex 32)"
+          echo "::add-mask::$secret"
+          export JANUS_TEST_SECRET="$secret"
+          conf="$prefix/etc/janus"
+          cat > "$conf/janus.transport.http.jcfg" <<'CONF'
+          general: {
+            base_path = "/janus"
+            http = true
+            port = 8088
+            ip = "127.0.0.1"
+            https = false
+          }
+          admin: {
+            admin_http = false
+            admin_https = false
+          }
+          CONF
+          "$prefix/bin/janus" -F "$conf" -i 127.0.0.1 -a "$secret" > "$RUNNER_TEMP/janus.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          "$RUNNER_TEMP/webrtc-client/bin/python" - <<'PY'
+          import asyncio, os, time, uuid, json
+          import aiohttp
+          from aiortc import RTCPeerConnection, RTCConfiguration, RTCSessionDescription, AudioStreamTrack, VideoStreamTrack
+          BASE = "http://127.0.0.1:8088/janus"
+          SECRET = os.environ["JANUS_TEST_SECRET"]
+          async def main():
+              async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=35)) as http:
+                  for _ in range(30):
+                      try:
+                          async with http.get(BASE+"/info") as res:
+                              info = await res.json()
+                              assert info["janus"] == "server_info", info
+                              break
+                      except (aiohttp.ClientError, asyncio.TimeoutError):
+                          await asyncio.sleep(1)
+                  else:
+                      raise RuntimeError("Gateway did not start")
+                  async def post(path, command, **fields):
+                      tx = uuid.uuid4().hex
+                      body = dict(janus=command, transaction=tx, apisecret=SECRET, **fields)
+                      async with http.post(BASE+path, json=body) as res:
+                          res.raise_for_status()
+                          data = await res.json()
+                      assert data["transaction"] == tx, data
+                      assert data["janus"] != "error", data
+                      return data
+                  session = "/" + str((await post("", "create"))["data"]["id"])
+                  pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+                  poll = None
+                  tasks = []
+                  loop = asyncio.get_running_loop()
+                  answer = loop.create_future()
+                  media = {kind: loop.create_future() for kind in ("audio","video")}
+                  echoes = asyncio.Queue()
+                  channel = pc.createDataChannel("janus-flow")
+                  opened = asyncio.Event()
+                  @channel.on("open")
+                  def on_open():
+                      opened.set()
+                  @channel.on("message")
+                  def on_message(message):
+                      echoes.put_nowait(message)
+                  async def consume(track):
+                      try:
+                          frame = await track.recv()
+                          if not media[track.kind].done():
+                              media[track.kind].set_result(frame)
+                      except Exception as exc:
+                          if not media[track.kind].done():
+                              media[track.kind].set_exception(exc)
+                  @pc.on("track")
+                  def on_track(track):
+                      if track.kind in media:
+                          tasks.append(asyncio.create_task(consume(track)))
+                  try:
+                      handle = session + "/" + str((await post(session,"attach",plugin="janus.plugin.echotest"))["data"]["id"])
+                      async def polling():
+                          while True:
+                              async with http.get(BASE+session, params={"rid":str(time.time_ns()),"maxev":"10","apisecret":SECRET}) as res:
+                                  res.raise_for_status()
+                                  events = await res.json()
+                              for event in events if isinstance(events,list) else [events]:
+                                  if event.get("janus") == "error":
+                                      raise RuntimeError(str(event))
+                                  jsep = event.get("jsep")
+                                  if jsep and not answer.done():
+                                      answer.set_result(jsep)
+                      poll = asyncio.create_task(polling())
+                      pc.addTrack(AudioStreamTrack())
+                      pc.addTrack(VideoStreamTrack())
+                      await pc.setLocalDescription(await pc.createOffer())
+                      reply = await post(handle,"message",body={"audio":True,"video":True},jsep={"type":"offer","sdp":pc.localDescription.sdp,"trickle":False})
+                      if reply.get("jsep") and not answer.done():
+                          answer.set_result(reply["jsep"])
+                      remote = await asyncio.wait_for(answer,30)
+                      await pc.setRemoteDescription(RTCSessionDescription(sdp=remote["sdp"],type=remote["type"]))
+                      await asyncio.wait_for(opened.wait(),30)
+                      print("PASS negotiated SCTP DataChannel")
+                      nonce = uuid.uuid4().hex
+                      message = json.dumps({"type":"flow_probe","nonce":nonce},separators=(",",":"))
+                      channel.send(message)
+                      returned = await asyncio.wait_for(echoes.get(),15)
+                      assert returned == "Janus EchoTest here! You wrote: "+message, returned
+                      print("PASS exact structured text roundtrip")
+                      audio,video = await asyncio.wait_for(asyncio.gather(media["audio"],media["video"]),30)
+                      assert audio.samples > 0 and audio.sample_rate > 0
+                      assert video.width > 0 and video.height > 0
+                      print("PASS decoded audio frame")
+                      print("PASS decoded video frame")
+                      print("PASS negotiated media transport")
+                  finally:
+                      if poll:
+                          poll.cancel()
+                          await asyncio.gather(poll,return_exceptions=True)
+                      for task in tasks:
+                          task.cancel()
+                      await asyncio.gather(*tasks,return_exceptions=True)
+                      await pc.close()
+                      destroyed = await post(session,"destroy")
+                      assert destroyed["janus"] == "success", destroyed
+                      print("PASS authenticated session teardown")
+          asyncio.run(asyncio.wait_for(main(),120))
+          PY
+      - name: Publish test scope
+        if: always()
+        run: |
+          echo 'Synthetic local WebRTC only; not a public endpoint, real human call, native VOICE/RETINA binding, or production KEY credential test.' >> "$GITHUB_STEP_SUMMARY"

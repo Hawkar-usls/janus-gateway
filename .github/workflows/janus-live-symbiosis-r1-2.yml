@@ -1,0 +1,105 @@
+name: JANUS Live Symbiosis R1.2 - scoped token authorization
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-2.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential autoconf automake libtool pkg-config libglib2.0-dev zlib1g-dev libjansson-dev libconfig-dev libnice-dev libssl-dev libsrtp2-dev libmicrohttpd-dev libwebsockets-dev libusrsctp-dev libopus-dev libogg-dev libcurl4-openssl-dev
+      - name: Build and install
+        run: |
+          ./autogen.sh
+          ./configure --prefix="$RUNNER_TEMP/janus" --disable-docs
+          make -j2
+          make install
+          make configs
+      - name: Isolated least privilege and revocation contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          prefix="$RUNNER_TEMP/janus"
+          admin="$(openssl rand -hex 32)"
+          token="$(openssl rand -hex 32)"
+          echo "::add-mask::$admin"
+          echo "::add-mask::$token"
+          export JANUS_TEST_ADMIN="$admin" JANUS_TEST_TOKEN="$token"
+          conf="$prefix/etc/janus"
+          sed -i -E "s/^[[:space:]]*admin_secret[[:space:]]*=.*/  admin_secret = \"$admin\"/" "$conf/janus.jcfg"
+          grep -q "admin_secret = \"$admin\"" "$conf/janus.jcfg" || exit 1
+          cat > "$conf/janus.transport.http.jcfg" <<'CONF'
+          general: {
+            base_path = "/janus"
+            http = true
+            port = 8088
+            ip = "127.0.0.1"
+            https = false
+          }
+          admin: {
+            admin_base_path = "/admin"
+            admin_http = true
+            admin_port = 7088
+            admin_ip = "127.0.0.1"
+            admin_https = false
+          }
+          CONF
+          "$prefix/bin/janus" -F "$conf" -A -i 127.0.0.1 > "$RUNNER_TEMP/janus.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          python3 - <<'PY'
+          import json, os, time, urllib.request, uuid
+          admin = os.environ["JANUS_TEST_ADMIN"]
+          token = os.environ["JANUS_TEST_TOKEN"]
+          core = "http://127.0.0.1:8088/janus"
+          monitor = "http://127.0.0.1:7088/admin"
+          def req(base, path, command, **fields):
+              tx = uuid.uuid4().hex
+              body = {"janus":command,"transaction":tx,**fields}
+              request = urllib.request.Request(base+path,json.dumps(body).encode(),{"Content-Type":"application/json"})
+              with urllib.request.urlopen(request,timeout=5) as res:
+                  data = json.load(res)
+              assert data.get("transaction") == tx, "transaction mismatch"
+              return data
+          def expect(data, value, label):
+              assert data.get("janus") == value, label
+              print("PASS "+label)
+          for _ in range(30):
+              try:
+                  with urllib.request.urlopen(core+"/info",timeout=2) as res:
+                      info=json.load(res)
+                  break
+              except OSError:
+                  time.sleep(1)
+          else:
+              raise RuntimeError("server start failed")
+          assert info["janus"]=="server_info"
+          expect(req(core,"","create"),"error","anonymous denied")
+          expect(req(monitor,"","list_tokens",admin_secret=token),"error","client token cannot administer")
+          expect(req(core,"","create",token=token),"error","unregistered token denied")
+          expect(req(monitor,"","add_token",admin_secret=admin,token=token,plugins=["janus.plugin.echotest"]),"success","scoped token registered")
+          created=req(core,"","create",token=token)
+          expect(created,"success","scoped session created")
+          session="/"+str(created["data"]["id"])
+          attached=req(core,session,"attach",token=token,plugin="janus.plugin.echotest")
+          expect(attached,"success","allowed plugin admitted")
+          handle=session+"/"+str(attached["data"]["id"])
+          expect(req(core,session,"attach",token=token,plugin="janus.plugin.videoroom"),"error","out of scope plugin rejected")
+          expect(req(core,handle,"detach",token=token),"success","allowed handle detached")
+          expect(req(core,session,"destroy",token=token),"success","authorized session destroyed")
+          expect(req(monitor,"","remove_token",admin_secret=admin,token=token),"success","token revoked")
+          expect(req(core,"","create",token=token),"error","revoked token rejected")
+          PY
+      - name: Publish test scope
+        if: always()
+        run: |
+          echo 'Ephemeral local token policy test only. No production secrets, external hosts, paid services, or native KEY/ROWAN execution.' >> "$GITHUB_STEP_SUMMARY"

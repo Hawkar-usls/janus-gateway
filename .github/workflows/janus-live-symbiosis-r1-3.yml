@@ -1,0 +1,68 @@
+name: JANUS Live Symbiosis R1.3 - native resource admission audit
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-3.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 57eedfe3b26bc07d798ddab816ced5b2921dcee5
+          path: demiurge
+          persist-credentials: false
+      - name: Read actual KEY implementation and current ROWAN ledger
+        working-directory: demiurge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 57eedfe3b26bc07d798ddab816ced5b2921dcee5
+          git fetch --no-tags origin +refs/heads/pantheon/rowan-global-ledger:refs/remotes/origin/key-rowan-global
+          python3 -m tools.key_r21_homeostasis test
+          python3 - <<'PY'
+          import json, subprocess, pathlib, hashlib
+          from tools.key_r21_homeostasis import rowan_state
+          ref="refs/remotes/origin/key-rowan-global"
+          raw=subprocess.check_output(["git","show",ref+":pantheon/ROWAN_GLOBAL.json"])
+          state=rowan_state(json.loads(raw))
+          assert state["scope"]=="NVIDIA_ONLY"
+          assert state["execution_authority"] is False and state["billing_verified"] is False
+          print("PASS actual KEY parser and ROWAN schema")
+          print("PASS NVIDIA-only quota cannot authorize Gateway")
+          runs=[
+              (47695294921,"b35dd125de4865b37405725e25e9e5f230643b2d"),
+              (47701470214,"8d5cc191d4bb17f90321a667d2e84788c9f8726e"),
+              (47701780500,"baf3e9eedf620d03fcf5b5f67008044d0657dc71")
+          ]
+          for rid,sha in runs:
+              response=json.loads(subprocess.check_output(["gh","api",f"repos/Hawkar-usls/janus-gateway/actions/runs/{rid}"]))
+              assert response["head_sha"]==sha and response["conclusion"]=="success" and response["status"]=="completed"
+          print("PASS previous Gateway runs pinned to exact commits")
+          receipt={
+              "schema":"janus.gateway.resource.admission.audit.v1",
+              "key_source_commit":"57eedfe3b26bc07d798ddab816ced5b2921dcee5",
+              "rowan_source_commit":subprocess.check_output(["git","rev-parse",ref],text=True).strip(),
+              "rowan_blob_sha256":hashlib.sha256(raw).hexdigest(),
+              "rowan_observation":state,
+              "gateway_run_ids":[rid for rid,_ in runs],
+              "gateway_quota_authority":False,
+              "production_execution_authority":False,
+              "paid_calls":0,
+              "status":"GATEWAY_RESOURCE_AUTHORITY_HOLD"
+          }
+          pathlib.Path("gateway-admission-receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
+          print("PASS fail-closed admission receipt")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gateway-r13-admission-audit
+          path: demiurge/gateway-admission-receipt.json
+          retention-days: 30

@@ -1,0 +1,93 @@
+name: JANUS Live Symbiosis R1 - Core API smoke
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential autoconf automake libtool pkg-config libglib2.0-dev zlib1g-dev libjansson-dev libconfig-dev libnice-dev libssl-dev libsrtp2-dev libmicrohttpd-dev libwebsockets-dev libusrsctp-dev libopus-dev libogg-dev libcurl4-openssl-dev
+      - name: Build and install
+        run: |
+          ./autogen.sh
+          ./configure --prefix="$RUNNER_TEMP/janus" --disable-docs
+          make -j2
+          make install
+          make configs
+      - name: Local authenticated Core API contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/janus"
+          secret="$(openssl rand -hex 32)"
+          echo "::add-mask::$secret"
+          export JANUS_TEST_SECRET="$secret"
+          conf="$prefix/etc/janus"
+          cat > "$conf/janus.transport.http.jcfg" <<'CONF'
+          general: {
+            base_path = "/janus"
+            http = true
+            port = 8088
+            ip = "127.0.0.1"
+            https = false
+          }
+          admin: {
+            admin_http = false
+            admin_https = false
+          }
+          CONF
+          "$prefix/bin/janus" -F "$conf" -a "$secret" > "$RUNNER_TEMP/janus.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          python3 - <<'PY'
+          import json, os, time, urllib.request, uuid
+          base = "http://127.0.0.1:8088/janus"
+          def post(path, command, auth=True, **fields):
+              tx = uuid.uuid4().hex
+              msg = {"janus": command, "transaction": tx, **fields}
+              if auth:
+                  msg["apisecret"] = os.environ["JANUS_TEST_SECRET"]
+              req = urllib.request.Request(base+path, json.dumps(msg).encode(), {"Content-Type":"application/json"})
+              with urllib.request.urlopen(req, timeout=5) as response:
+                  data = json.load(response)
+              assert data.get("transaction") == tx, data
+              return data
+          for i in range(30):
+              try:
+                  with urllib.request.urlopen(base+"/info", timeout=2) as response:
+                      info = json.load(response)
+                  break
+              except OSError:
+                  time.sleep(1)
+          else:
+              raise RuntimeError("Gateway failed to start")
+          assert info["janus"] == "server_info"
+          print("PASS server info")
+          assert post("", "create", auth=False)["janus"] == "error"
+          print("PASS unauthorized create rejected")
+          created = post("", "create")
+          assert created["janus"] == "success", created
+          session = "/" + str(created["data"]["id"])
+          print("PASS authenticated session")
+          for plugin in ("echotest", "videoroom", "audiobridge", "streaming", "textroom"):
+              attached = post(session, "attach", plugin="janus.plugin."+plugin)
+              assert attached["janus"] == "success", attached
+              handle = session + "/" + str(attached["data"]["id"])
+              assert post(handle, "detach")["janus"] == "success"
+              print("PASS attach/detach", plugin)
+          assert post(session, "destroy")["janus"] == "success"
+          print("PASS session destroyed")
+          PY
+      - name: Publish test scope
+        if: always()
+        run: |
+          echo 'Local CI only; no production host, no live media, no KEY credentials, no paid provider calls.' >> "$GITHUB_STEP_SUMMARY"

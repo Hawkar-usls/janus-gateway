@@ -1,0 +1,162 @@
+name: JANUS Live Symbiosis R1.6 - two process TextRoom dialogue
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-6.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential autoconf automake libtool pkg-config libglib2.0-dev zlib1g-dev libjansson-dev libconfig-dev libnice-dev libssl-dev libsrtp2-dev libmicrohttpd-dev libwebsockets-dev libusrsctp-dev libopus-dev libogg-dev libcurl4-openssl-dev
+      - name: Build and install
+        run: |
+          ./autogen.sh
+          ./configure --prefix="$RUNNER_TEMP/janus" --disable-docs
+          make -j2
+          make install
+          make configs
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: f40ae61237e1f97d73bd664dee13547f3361e2e6
+          path: brain
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 890a69e7b9abd8fd0886515490b4f237ada05dcf
+          path: original-model
+          sparse-checkout: |
+            models/gen0002
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU inference and transport dependencies
+        run: |
+          python -m pip install --disable-pip-version-check torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --disable-pip-version-check transformers==4.48.3 peft==0.13.2 safetensors==0.5.3 aiortc==1.14.0 aiohttp
+      - name: Actual two-process G2 dialogue and recipient receipts
+        shell: bash
+        env:
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          TOKENIZERS_PARALLELISM: 'false'
+          OMP_NUM_THREADS: '4'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          umask 077
+          prefix="$RUNNER_TEMP/janus"
+          admin="$(openssl rand -hex 32)"
+          client="$(openssl rand -hex 32)"
+          model="$(openssl rand -hex 32)"
+          roompin="$(openssl rand -hex 32)"
+          echo "::add-mask::$admin"
+          echo "::add-mask::$client"
+          echo "::add-mask::$model"
+          echo "::add-mask::$roompin"
+          export JANUS_TEST_ADMIN="$admin" JANUS_CLIENT_TOKEN="$client" JANUS_MODEL_TOKEN="$model" JANUS_ROOM_PIN="$roompin"
+          conf="$prefix/etc/janus"
+          sed -i -E "s/^[[:space:]]*admin_secret[[:space:]]*=.*/  admin_secret = \"$admin\"/" "$conf/janus.jcfg"
+          grep -q "admin_secret = \"$admin\"" "$conf/janus.jcfg" || exit 1
+          cat > "$conf/janus.transport.http.jcfg" <<'CONF'
+          general: {
+            base_path = "/janus"
+            http = true
+            port = 8088
+            ip = "127.0.0.1"
+            https = false
+          }
+          admin: {
+            admin_base_path = "/admin"
+            admin_http = true
+            admin_port = 7088
+            admin_ip = "127.0.0.1"
+            admin_https = false
+          }
+          CONF
+          cat > "$conf/janus.plugin.textroom.jcfg" <<CONF
+          general: {
+            admin_key = "$admin"
+            json = "compact"
+          }
+          room-61526: {
+            description = "Private isolated test"
+            is_private = true
+            pin = "$roompin"
+            secret = "$admin"
+            history = 0
+          }
+          CONF
+          "$prefix/bin/janus" -F "$conf" -A -i 127.0.0.1 -s 180 > "$RUNNER_TEMP/janus.log" 2>&1 &
+          pid=$!
+          mpid=""
+          trap 'if [ -n "$mpid" ]; then kill "$mpid" 2>/dev/null || true; fi; kill "$pid" 2>/dev/null || true' EXIT
+          python - <<'PY'
+          import os,json,time,uuid,urllib.request
+          for _ in range(30):
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:8088/janus/info",timeout=2) as r:assert json.load(r)["janus"]=="server_info"
+                  break
+              except OSError:time.sleep(1)
+          else:raise RuntimeError("gateway startup")
+          for k in ("JANUS_CLIENT_TOKEN","JANUS_MODEL_TOKEN"):
+              d=dict(janus="add_token",transaction=uuid.uuid4().hex,admin_secret=os.environ["JANUS_TEST_ADMIN"],token=os.environ[k],plugins=["janus.plugin.textroom"])
+              req=urllib.request.Request("http://127.0.0.1:7088/admin",json.dumps(d).encode(),{"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=5) as r:assert json.load(r)["janus"]=="success"
+          assert os.environ["JANUS_CLIENT_TOKEN"]!=os.environ["JANUS_MODEL_TOKEN"]
+          print("PASS separate scoped tokens registered")
+          PY
+          export PYTHONPATH="$PWD/brain"
+          python -m py_compile janus_integration/gateway_r16_peers.py
+          env -u JANUS_TEST_ADMIN -u JANUS_CLIENT_TOKEN -u JANUS_MODEL_TOKEN JANUS_PEER_TOKEN="$model" python janus_integration/gateway_r16_peers.py model &
+          mpid=$!
+          for i in $(seq 1 180); do
+            if [ -f r16-model-ready ]; then break; fi
+            kill -0 "$mpid" || exit 1
+            sleep 1
+          done
+          test -f r16-model-ready
+          env -u JANUS_TEST_ADMIN -u JANUS_CLIENT_TOKEN -u JANUS_MODEL_TOKEN JANUS_PEER_TOKEN="$client" python janus_integration/gateway_r16_peers.py client
+          wait "$mpid"
+          mpid=""
+          python - <<'PY'
+          import json,os,uuid,urllib.request
+          a=json.load(open("r16-client.json"))["rows"]
+          b=json.load(open("r16-model.json"))["rows"]
+          assert len(a)==len(b)==2
+          for x,y in zip(a,b):
+              assert x["request"]==y["request"] and x["response"]==y["response"]
+              assert y["generation"]["raw_text"]==x["response"]["raw"]
+              assert y["ack"]["sha256"]==x["response"]["sha256"]
+          print("PASS two process reports agree exactly")
+          for k in ("JANUS_CLIENT_TOKEN","JANUS_MODEL_TOKEN"):
+              token=os.environ[k]
+              d=dict(janus="remove_token",transaction=uuid.uuid4().hex,admin_secret=os.environ["JANUS_TEST_ADMIN"],token=token)
+              req=urllib.request.Request("http://127.0.0.1:7088/admin",json.dumps(d).encode(),{"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=5) as r:assert json.load(r)["janus"]=="success"
+              req=urllib.request.Request("http://127.0.0.1:8088/janus",json.dumps(dict(janus="create",transaction=uuid.uuid4().hex,token=token)).encode(),{"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=5) as r:assert json.load(r)["janus"]=="error"
+          print("PASS both tokens revoked and rejected")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gateway-r16-two-peer-dialogue
+          path: |
+            r16-client.json
+            r16-model.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Scope
+        if: always()
+        run: echo 'Two separate local client processes via TextRoom, not separate hosts, production identity, public hosting or semantic quality certification.' >> "$GITHUB_STEP_SUMMARY"

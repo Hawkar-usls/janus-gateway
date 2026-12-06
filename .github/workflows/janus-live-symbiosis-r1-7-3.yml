@@ -1,0 +1,71 @@
+name: JANUS R1.7.3 - real local model awakening
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-7-3.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: gateway-r173-awakening
+  cancel-in-progress: false
+jobs:
+  awakening:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: f40ae61237e1f97d73bd664dee13547f3361e2e6
+          path: brain
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 890a69e7b9abd8fd0886515490b4f237ada05dcf
+          path: original-model
+          sparse-checkout: |
+            models/gen0002
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 57eedfe3b26bc07d798ddab816ced5b2921dcee5
+          path: key-source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install exact CPU model and transport dependencies
+        run: |
+          python -m pip install --disable-pip-version-check torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --disable-pip-version-check transformers==4.48.3 peft==0.13.2 safetensors==0.5.3 aiortc==1.14.0 aiohttp websockets==15.0.1
+      - name: Two actual G2 wake cycles and no duplicate execution
+        env:
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          TOKENIZERS_PARALLELISM: 'false'
+          OMP_NUM_THREADS: '4'
+        run: |
+          git -C key-source fetch --no-tags origin refs/heads/pantheon/rowan-global-ledger
+          git -C key-source show FETCH_HEAD:pantheon/ROWAN_GLOBAL.json > rowan.json
+          git -C key-source rev-parse FETCH_HEAD > rowan-commit.txt
+          test "$(git -C key-source rev-parse HEAD)" = 57eedfe3b26bc07d798ddab816ced5b2921dcee5
+          export PYTHONPATH="$PWD/key-source"
+          python -m py_compile janus_integration/gateway_r173_awakening.py
+          python janus_integration/gateway_r173_awakening.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gateway-r173-awakening
+          path: |
+            gateway-r173-report.json
+            r173-experience.sqlite
+            rowan-commit.txt
+          if-no-files-found: warn
+          retention-days: 30

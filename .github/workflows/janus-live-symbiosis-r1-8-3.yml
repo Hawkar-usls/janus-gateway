@@ -1,0 +1,166 @@
+name: JANUS R1.8.3 - semantic representation intelligence
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-8-3.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gateway-metabolism-history
+  cancel-in-progress: false
+jobs:
+  learn:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      report_sha: ${{ steps.exam.outputs.report_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require completed prior archive exam
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/Hawkar-usls/janus-gateway/actions/runs/47717577027 > prior.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open("prior.json"))
+          assert d["head_sha"]=="093b4ae07f422c47d2dc3692d46f04e099927c7f" and d["status"]=="completed"
+          print("PASS prior completed workflow identity verified")
+          PY
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: f40ae61237e1f97d73bd664dee13547f3361e2e6
+          path: brain
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 890a69e7b9abd8fd0886515490b4f237ada05dcf
+          path: original-model
+          sparse-checkout: |
+            models/gen0002
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install --disable-pip-version-check torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --disable-pip-version-check transformers==4.48.3 peft==0.13.2 safetensors==0.5.3 aiortc==1.14.0 aiohttp numpy==1.26.4
+      - name: Measure actual hidden states and train contrast readout
+        id: exam
+        env:
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          TOKENIZERS_PARALLELISM: 'false'
+          OMP_NUM_THREADS: '4'
+        run: |
+          export PYTHONPATH="$PWD/brain"
+          export HISTORY_COMMIT="$(git -C history rev-parse HEAD)"
+          test -f prior.json
+          python -m py_compile janus_integration/gateway_r183_representation.py
+          python janus_integration/gateway_r183_representation.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r183-representation-evidence
+          path: r183-report.json
+          if-no-files-found: error
+          retention-days: 30
+  archive:
+    needs: learn
+    if: github.ref == 'refs/heads/janus-live-symbiosis-r1' && github.event_name == 'push' && github.run_attempt == 1
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+      - uses: actions/download-artifact@v4
+        with:
+          name: r183-representation-evidence
+          path: ${{ runner.temp }}/r183
+      - name: Validate and append representation evidence
+        working-directory: history
+        env:
+          REPORT_SHA: ${{ needs.learn.outputs.report_sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,math,os,re,statistics
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          src=Path(os.environ["RUNNER_TEMP"])/"r183/r183-report.json"
+          assert src.is_file() and not src.is_symlink() and 0<src.stat().st_size<=262144
+          raw=src.read_bytes();assert sha(raw)==os.environ["REPORT_SHA"]
+          d=json.loads(raw)
+          assert d["schema"]=="janus.gateway.r183.representation.v1" and d["run"]==os.environ["GITHUB_RUN_ID"] and d["head"]==os.environ["GITHUB_SHA"] and d["attempt"]=="1"
+          assert d["production_authority"] is False and d["provider_compute_calls"]==0
+          lin=d["lineage"];assert lin["parent_run"] in ("47716142166","47717577027")
+          parent=Path("metabolism-history")/(lin["parent_run"]+"-candidate")/"report.json"
+          p=parent.read_bytes();assert sha(p)==lin["parent_report_sha256"]
+          q=json.loads(p);assert q["decision"]=="CANDIDATE_REVIEW"
+          assert d["parent_adapter_tensor_sha256"]==q["candidate_adapter_tensor_sha256"] and d["original_adapter_tensor_sha256"]==q["original_adapter_tensor_sha256"] and d["base_parameter_sha256"]==q["base_parameter_sha256"]
+          assert d["train_lemmas"]==["bat","seal","crane","rock"] and d["test_lemmas"]==["pupil","date","jam","mole"]
+          assert len(d["layers"])==3 and d["layers"]==sorted(set(d["layers"]))
+          def acc(vals):return statistics.mean(1. if v>1e-8 else 0. if v< -1e-8 else .5 for v in vals)
+          for k in ("original","research_parent"):
+              z=d[k];rows=z["grams"];m=z["metrics"]
+              assert [r["lemma"] for r in rows]==d["train_lemmas"]+d["test_lemmas"]
+              assert m["train_triplets"]==m["test_triplets"]==144
+              assert len(m["readout"])==len(m["shuffled_readout"])==3
+              assert all(math.isfinite(v) for v in m["readout"]+m["shuffled_readout"])
+              for r in rows:
+                  assert len(r["contexts_sha256"])==len(r["activation_sha256"])==6
+                  assert all(re.fullmatch("[a-f0-9]{64}",x) for x in r["contexts_sha256"]+r["activation_sha256"])
+                  assert len(r["grams"])==3
+                  for matrix in r["grams"]+[r["lexical"]]:
+                      assert len(matrix)==6 and all(len(v)==6 for v in matrix)
+                      for i in range(6):
+                          assert abs(matrix[i][i]-1)<1e-5
+                          for j in range(6):
+                              assert math.isfinite(matrix[i][j]) and -1.000001<=matrix[i][j]<=1.000001 and abs(matrix[i][j]-matrix[j][i])<1e-5
+              assert len(m["per_lemma"])==4
+              for r,t in zip(rows[4:],m["per_lemma"]):
+                  assert t["lemma"]==r["lemma"] and t["triplets"]==36
+                  ds=[];lex=[]
+                  for a in range(6):
+                      for p in range(6):
+                          if p==a or p//3!=a//3:continue
+                          for n in range(6):
+                              if n//3==a//3:continue
+                              ds.append([g[a][p]-g[a][n] for g in r["grams"]]);lex.append(r["lexical"][a][p]-r["lexical"][a][n])
+                  assert math.isclose(t["readout_accuracy"],acc([sum(x*y for x,y in zip(v,m["readout"])) for v in ds]))
+                  assert math.isclose(t["shuffled_accuracy"],acc([sum(x*y for x,y in zip(v,m["shuffled_readout"])) for v in ds]))
+                  assert math.isclose(t["lexical_accuracy"],acc(lex))
+                  assert all(math.isclose(t["layer_accuracy"][i],acc([v[i] for v in ds])) for i in range(3))
+              for name in ("readout_accuracy","shuffled_accuracy","lexical_accuracy"):
+                  assert math.isclose(m[name],statistics.mean(t[name] for t in m["per_lemma"]))
+              assert math.isclose(m["last_layer_accuracy"],statistics.mean(t["layer_accuracy"][-1] for t in m["per_lemma"]))
+          assert all(a["contexts_sha256"]==b["contexts_sha256"] for a,b in zip(d["original"]["grams"],d["research_parent"]["grams"]))
+          a,b=d["original"]["metrics"],d["research_parent"]["metrics"]
+          gate=b["readout_accuracy"]>max(b["lexical_accuracy"],b["shuffled_accuracy"],.5) and b["readout_accuracy"]>a["readout_accuracy"]
+          assert d["decision"]==("REPRESENTATION_CANDIDATE_REVIEW" if gate else "HOLD_NO_PROVEN_REPRESENTATION_GAIN")
+          dst=Path("metabolism-history")/(d["run"]+"-representation.json")
+          with dst.open("xb") as f:f.write(raw)
+          print("PASS representation evidence and held-out metrics recomputed")
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "metabolism-history/${GITHUB_RUN_ID}-representation.json"
+          git commit -m "Archive R1.8.3 representation evidence ${GITHUB_RUN_ID}"
+          git push origin HEAD:refs/heads/janus/metabolism-history
+          test "$(git ls-remote origin refs/heads/janus/metabolism-history | cut -f1)" = "$(git rev-parse HEAD)"
+          echo 'PASS durable representation history verified'

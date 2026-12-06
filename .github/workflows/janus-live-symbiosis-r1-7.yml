@@ -1,0 +1,121 @@
+name: JANUS Live Symbiosis R1.7 - signed cross-VM artifact exchange
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-7.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: gateway-r17-cross-vm
+  cancel-in-progress: false
+jobs:
+  sender:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      pub_sha: ${{ steps.packet.outputs.pub_sha }}
+      body_sha: ${{ steps.packet.outputs.body_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Signed request on fresh sender VM
+        id: packet
+        run: |
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          python3 janus_integration/gateway_r17_cross_vm.py request
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r17-request
+          path: request/
+          if-no-files-found: error
+          retention-days: 7
+  model:
+    needs: sender
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      pub_sha: ${{ steps.packet.outputs.pub_sha }}
+      body_sha: ${{ steps.packet.outputs.body_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: f40ae61237e1f97d73bd664dee13547f3361e2e6
+          path: brain
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 890a69e7b9abd8fd0886515490b4f237ada05dcf
+          path: original-model
+          sparse-checkout: |
+            models/gen0002
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          python -m pip install --disable-pip-version-check torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --disable-pip-version-check transformers==4.48.3 peft==0.13.2 safetensors==0.5.3 aiortc==1.14.0 aiohttp
+      - uses: actions/download-artifact@v4
+        with:
+          name: r17-request
+          path: request
+      - name: Verify signed request and execute frozen G2
+        id: packet
+        env:
+          REQ_PUB: ${{ needs.sender.outputs.pub_sha }}
+          REQ_BODY: ${{ needs.sender.outputs.body_sha }}
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          TOKENIZERS_PARALLELISM: 'false'
+          OMP_NUM_THREADS: '4'
+        run: |
+          export PYTHONPATH="$PWD/brain"
+          python janus_integration/gateway_r17_cross_vm.py respond
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r17-response
+          path: response/
+          if-no-files-found: error
+          retention-days: 7
+  recipient:
+    needs: [sender, model]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: r17-request
+          path: request
+      - uses: actions/download-artifact@v4
+        with:
+          name: r17-response
+          path: response
+      - name: Independent VM verifies response and receipt replay control
+        id: receipt
+        env:
+          REQ_PUB: ${{ needs.sender.outputs.pub_sha }}
+          REQ_BODY: ${{ needs.sender.outputs.body_sha }}
+          RES_PUB: ${{ needs.model.outputs.pub_sha }}
+          RES_BODY: ${{ needs.model.outputs.body_sha }}
+        run: python3 janus_integration/gateway_r17_cross_vm.py receive
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r17-recipient-receipt
+          path: |
+            receipt/
+            receipt.sqlite
+          if-no-files-found: error
+          retention-days: 7
+      - name: Scope
+        if: always()
+        run: echo 'Finite asynchronous cross-VM artifact test; no live cross-host WebRTC, public service, owner identity, provider inference call, production resource authority or permanent history.' >> "$GITHUB_STEP_SUMMARY"

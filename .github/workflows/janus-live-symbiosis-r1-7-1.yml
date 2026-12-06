@@ -1,0 +1,51 @@
+name: JANUS Live Symbiosis R1.7.1 - network admission preflight
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-7-1.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 57eedfe3b26bc07d798ddab816ced5b2921dcee5
+          path: brain
+          persist-credentials: false
+      - name: Read current ROWAN ledger and run exact parser
+        run: |
+          git -C brain fetch --no-tags origin refs/heads/pantheon/rowan-global-ledger
+          git -C brain show FETCH_HEAD:pantheon/ROWAN_GLOBAL.json > rowan.json
+          git -C brain rev-parse FETCH_HEAD > rowan-commit.txt
+          export PYTHONPATH="$PWD/brain"
+          python3 -m tools.key_r21_homeostasis test
+          python3 janus_integration/gateway_r171_network_admission.py test
+          python3 janus_integration/gateway_r171_network_admission.py audit rowan.json
+      - name: Verify original cross-VM exam
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/Hawkar-usls/janus-gateway/actions/runs/47710333733 > prior.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open("prior.json"))
+          assert d["head_sha"]=="d2fba6638d8df2765c5bdbc038155e34a30a4724" and d["conclusion"]=="success" and d["status"]=="completed"
+          print("PASS original cross-VM workflow identity and conclusion")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gateway-r171-network-preflight
+          path: |
+            gateway-r171-admission.json
+            rowan-commit.txt
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,148 @@
+name: JANUS R1.7.8 - metabolic homeostasis
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-7-8.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gateway-metabolism-history
+  cancel-in-progress: false
+jobs:
+  learn:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      report_sha: ${{ steps.exam.outputs.report_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require completed prior archive exam
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/Hawkar-usls/janus-gateway/actions/runs/47715399193 > prior.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open("prior.json"))
+          assert d["head_sha"]=="47406c36ac8efa360bc5592c8dbff9c40ce2f2f6" and d["status"]=="completed" and d["conclusion"]=="success"
+          print("PASS prior completed workflow identity verified")
+          PY
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: f40ae61237e1f97d73bd664dee13547f3361e2e6
+          path: brain
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 890a69e7b9abd8fd0886515490b4f237ada05dcf
+          path: original-model
+          sparse-checkout: |
+            models/gen0002
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install --disable-pip-version-check torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --disable-pip-version-check transformers==4.48.3 peft==0.13.2 safetensors==0.5.3 aiortc==1.14.0 aiohttp numpy==1.26.4
+      - name: Learn from prior history and execute distinct held-out routes
+        id: exam
+        env:
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          TOKENIZERS_PARALLELISM: 'false'
+          OMP_NUM_THREADS: '4'
+        run: |
+          export PYTHONPATH="$PWD/brain"
+          export HISTORY_COMMIT="$(git -C history rev-parse HEAD)"
+          test -f history/metabolism-history/47715399193.json
+          python -m py_compile janus_integration/gateway_r178_homeostasis.py
+          python janus_integration/gateway_r178_homeostasis.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r178-homeostasis-evidence
+          path: r178-history.json
+          if-no-files-found: error
+          retention-days: 30
+  archive:
+    needs: learn
+    if: github.ref == 'refs/heads/janus-live-symbiosis-r1' && github.event_name == 'push' && github.run_attempt == 1
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+      - uses: actions/download-artifact@v4
+        with:
+          name: r178-homeostasis-evidence
+          path: ${{ runner.temp }}/r178
+      - name: Validate and append utility measurements
+        working-directory: history
+        env:
+          REPORT_SHA: ${{ needs.learn.outputs.report_sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,math,os,re
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def canon(d):return json.dumps(d,sort_keys=True,ensure_ascii=False,separators=(",",":"),allow_nan=False).encode()
+          src=Path(os.environ["RUNNER_TEMP"])/"r178/r178-history.json"
+          assert src.is_file() and not src.is_symlink() and src.stat().st_size<131072
+          raw=src.read_bytes();assert sha(raw)==os.environ["REPORT_SHA"]
+          d=json.loads(raw)
+          assert d["schema"]=="janus.metabolism.history.v3" and d["run"]==os.environ["GITHUB_RUN_ID"] and d["head"]==os.environ["GITHUB_SHA"] and d["attempt"]=="1"
+          assert d["provider_compute_calls"]==0 and d["production_authority"] is False
+          assert d["prior_runs"]==["47715012851","47715399193"]
+          assert d["prior_sha256"]==[sha(Path("metabolism-history",r+".json").read_bytes()) for r in d["prior_runs"]]
+          assert d["policy_sha256"]==sha(canon(d["policy"]))
+          assert len(d["calibration"])==9 and len(d["heldout"])==6
+          def row(r):
+              if r is None:return
+              assert set(r)=={"id","prompt_sha256","input_tokens","budget","generated_tokens","cpu_s","wall_s","rss_before_kib","rss_after_kib","peak_process_rss_kib","exact_pass","raw_sha256","category"}
+              assert r["id"] in "qrstuvwxy" and r["budget"] in (8,16,32)
+              assert r["category"] in ("math","translation","format") and type(r["exact_pass"]) is bool
+              assert all(re.fullmatch("[a-f0-9]{64}",r[k]) for k in ("prompt_sha256","raw_sha256"))
+              assert all(type(r[k]) in (int,float) and math.isfinite(r[k]) and r[k]>=0 for k in ("input_tokens","generated_tokens","cpu_s","wall_s","rss_before_kib","rss_after_kib","peak_process_rss_kib"))
+          for r in d["calibration"]:row(r)
+          for t in d["heldout"]:
+              for r in t["measurements"]+[t["adaptive"],t["old"],t["fixed"]]:row(r)
+          for k in ("adaptive","old","fixed"):
+              rows=[t[k] for t in d["heldout"] if t[k] is not None]
+              m=d["metrics"][k];cpu=sum(r["cpu_s"] for r in rows)
+              assert m["coverage"]==len(rows) and m["holds"]==6-len(rows) and m["correct"]==sum(r["exact_pass"] for r in rows)
+              assert math.isclose(m["cpu_s"],cpu) and (m["correct_per_cpu_s"] is None if cpu==0 else math.isclose(m["correct_per_cpu_s"],m["correct"]/cpu))
+          assert d["decision"] in ("CANDIDATE_REVIEW","HOLD_NO_PROVEN_BENEFIT")
+          a,f=d["metrics"]["adaptive"],d["metrics"]["fixed"]
+          regress=sum(t["fixed"]["exact_pass"] and (t["adaptive"] is None or not t["adaptive"]["exact_pass"]) for t in d["heldout"])
+          over=sum(t["adaptive"] is not None and t["adaptive"]["cpu_s"]>d["policy"]["soft_cap_cpu_s"] for t in d["heldout"])
+          assert d["fixed_regressions"]==regress and d["soft_cap_overruns"]==over
+          if d["decision"]=="CANDIDATE_REVIEW":
+              assert a["coverage"]==6 and regress==over==0 and a["correct"]>0 and a["cpu_s"]<.95*f["cpu_s"] and a["correct_per_cpu_s"]>f["correct_per_cpu_s"]
+          target=Path("metabolism-history")/(d["run"]+".json")
+          with target.open("x") as f:f.write(raw.decode()+"\n")
+          print("PASS linked utility metrics recomputed and validated")
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "metabolism-history/${GITHUB_RUN_ID}.json"
+          git commit -m "Archive R1.7.8 utility outcome ${GITHUB_RUN_ID}"
+          git push origin HEAD:refs/heads/janus/metabolism-history
+          test "$(git ls-remote origin refs/heads/janus/metabolism-history | cut -f1)" = "$(git rev-parse HEAD)"
+          echo 'PASS durable metabolic utility history verified'

@@ -3,8 +3,6 @@ import asyncio,hashlib,hmac,json,os,re,secrets,sqlite3,sys,tempfile,time,uuid
 from pathlib import Path
 from websockets.asyncio.server import serve
 from websockets.asyncio.client import connect
-from tools.key_r21_homeostasis import rowan_state
-from gateway_r172_elastic_transport import canon,sha,sign,packet,check
 SCRIPT=str(Path(__file__).resolve())
 MAX=16384
 PROMPTS=("Что отличает предположение от проверенного факта?","Why should a scientist preserve a negative result?")
@@ -17,6 +15,10 @@ def worker():
     result=generate(tk,model,prompt)
     assert result["output_ids"] and before==adapter_hash(model)
     print("R173_RESULT "+json.dumps({"generation":result,"adapter_unchanged":True,"pid":os.getpid()},ensure_ascii=False),flush=True)
+if __name__=="__main__" and sys.argv[1:]==["worker"]:
+    worker();sys.exit(0)
+from tools.key_r21_homeostasis import rowan_state
+from gateway_r172_elastic_transport import canon,sha,sign,packet,check
 class Engine:
     def __init__(self,db,key,ledger):
         self.db=db;self.key=key;self.rowan=rowan_state(ledger);self.lock=asyncio.Lock();self.active=None;self.launches=0;self.exits=[]
@@ -47,7 +49,7 @@ class Engine:
             start=time.monotonic()
             proc=None
             try:
-                proc=await asyncio.create_subprocess_exec(sys.executable,SCRIPT,"worker",stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
+                proc=await asyncio.create_subprocess_exec(sys.executable,SCRIPT,"worker",env=dict(os.environ,PYTHONPATH=str(Path("brain").resolve())),stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
                 self.active=proc
                 out,err=await asyncio.wait_for(proc.communicate(canon({"prompt":q["prompt"]})),120)
                 if proc.returncode!=0:raise RuntimeError("worker failure")
@@ -111,5 +113,4 @@ async def exam():
     Path("gateway-r173-report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2)+"\n")
     for r in report["rows"]:print("R173_RAW "+json.dumps(r["generation"]["raw_text"],ensure_ascii=False),flush=True)
 if __name__=="__main__":
-    if len(sys.argv)==2 and sys.argv[1]=="worker":worker()
-    else:asyncio.run(asyncio.wait_for(exam(),360))
+    asyncio.run(asyncio.wait_for(exam(),360))

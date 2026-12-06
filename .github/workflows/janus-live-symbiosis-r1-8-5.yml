@@ -1,0 +1,156 @@
+name: JANUS R1.8.5 - language expression cortex
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-8-5.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gateway-metabolism-history
+  cancel-in-progress: false
+jobs:
+  learn:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      report_sha: ${{ steps.exam.outputs.report_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require completed prior archive exam
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/Hawkar-usls/janus-gateway/actions/runs/47719091126 > prior.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open("prior.json"))
+          assert d["head_sha"]=="3262a485f9d12b6e19933c9372e3b1e02d77795d" and d["status"]=="completed" and d["conclusion"]=="success"
+          print("PASS prior completed workflow identity verified")
+          PY
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: f40ae61237e1f97d73bd664dee13547f3361e2e6
+          path: brain
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 890a69e7b9abd8fd0886515490b4f237ada05dcf
+          path: original-model
+          sparse-checkout: |
+            models/gen0002
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install --disable-pip-version-check torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --disable-pip-version-check transformers==4.48.3 peft==0.13.2 safetensors==0.5.3 aiortc==1.14.0 aiohttp numpy==1.26.4
+      - name: Conditional output-only decoder training
+        id: exam
+        env:
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          TOKENIZERS_PARALLELISM: 'false'
+          OMP_NUM_THREADS: '4'
+        run: |
+          export PYTHONPATH="$PWD/brain"
+          export HISTORY_COMMIT="$(git -C history rev-parse HEAD)"
+          test -f prior.json
+          python -m py_compile janus_integration/gateway_r185_expression.py
+          python janus_integration/gateway_r185_expression.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r185-expression-evidence
+          path: |
+            r185-report.json
+            r185-decoder.safetensors
+          if-no-files-found: error
+          retention-days: 30
+  archive:
+    needs: learn
+    if: github.ref == 'refs/heads/janus-live-symbiosis-r1' && github.event_name == 'push' && github.run_attempt == 1
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+      - uses: actions/download-artifact@v4
+        with:
+          name: r185-expression-evidence
+          path: ${{ runner.temp }}/r185
+      - name: Validate diagnostic gate and archive output-only candidate
+        working-directory: history
+        env:
+          REPORT_SHA: ${{ needs.learn.outputs.report_sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,math,os,struct,unicodedata
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def norm(s):return unicodedata.normalize("NFC",s.strip().casefold())
+          def read(p,limit):
+              assert p.is_file() and not p.is_symlink() and 0<p.stat().st_size<=limit
+              return p.read_bytes()
+          src=Path(os.environ["RUNNER_TEMP"])/"r185"
+          raw=read(src/"r185-report.json",131072);assert sha(raw)==os.environ["REPORT_SHA"]
+          d=json.loads(raw)
+          assert d["schema"]=="janus.gateway.r185.expression.v1" and d["run"]==os.environ["GITHUB_RUN_ID"] and d["head"]==os.environ["GITHUB_SHA"] and d["attempt"]=="1"
+          assert d["production_authority"] is False and d["provider_compute_calls"]==0
+          h=read(Path("metabolism-history/47719091126-decoding.json"),131072)
+          p=read(Path("metabolism-history/47717577027-candidate/report.json"),131072)
+          q=json.loads(p);z=json.loads(h)["metrics"]
+          assert d["diagnostic_sha256"]==sha(h) and d["parent_report_sha256"]==sha(p) and d["parent_adapter_tensor_sha256"]==q["candidate_adapter_tensor_sha256"]
+          assert d["diagnostic_metrics"]==z
+          gate=z["similarity_correct"]>=24 and min(z["forced_mean_correct"],z["forced_sum_correct"])>=z["free_correct"]+3
+          assert d["diagnostic_gate"]==gate
+          w=None
+          if not gate:
+              assert d["decision"]=="HOLD_DIAGNOSTIC_GATE" and not (src/"r185-decoder.safetensors").exists()
+          else:
+              assert d["base_parameter_sha256"]==q["base_parameter_sha256"] and d["rank"]==8
+              assert len(d["losses"])==24 and all(math.isfinite(x) for x in d["losses"])
+              a,b=d["baseline"],d["candidate"]
+              assert len(a)==len(b)==18 and [r["id"] for r in a]==[r["id"] for r in b]
+              assert [r["expected"] for r in a]==[r["expected"] for r in b]
+              for r in a+b:
+                  assert r["exact_pass"]==(norm(r["raw"])==norm(r["expected"]))
+                  assert 0<=r["tokens"]<=16 and math.isfinite(r["cpu_s"]) and r["cpu_s"]>=0
+              def metrics(rows):return {"transfer_correct":sum(r["exact_pass"] for r in rows[:8]),"novel_correct":sum(r["exact_pass"] for r in rows[8:12]),"protected_correct":sum(r["exact_pass"] for r in rows[12:]),"tokens":sum(r["tokens"] for r in rows),"cpu_s":sum(r["cpu_s"] for r in rows)}
+              x,y=metrics(a),metrics(b);reg=sum(r["exact_pass"] and not s["exact_pass"] for r,s in zip(a,b))
+              assert d["metrics"]=={"baseline":x,"candidate":y,"regressions":reg}
+              ok=y["transfer_correct"]>x["transfer_correct"] and y["novel_correct"]>=x["novel_correct"] and reg==0
+              assert d["decision"]==("CANDIDATE_REVIEW" if ok else "HOLD_NO_PROVEN_GAIN")
+              w=read(src/"r185-decoder.safetensors",1048576);assert sha(w)==d["decoder_sha256"]
+              n=struct.unpack("<Q",w[:8])[0];assert 0<n<=65536 and n+8<len(w)
+              hdr=json.loads(w[8:8+n]);ts={k:v for k,v in hdr.items() if k!="__metadata__"}
+              assert set(ts)=={"a.weight","b.weight"} and ts["a.weight"]["shape"]==[8,d["hidden_size"]] and ts["b.weight"]["shape"]==[d["hidden_size"],8]
+              assert d["trainable_parameters"]==16*d["hidden_size"]
+          dst=Path("metabolism-history")/(d["run"]+"-expression");dst.mkdir(exist_ok=False)
+          (dst/"report.json").write_bytes(raw)
+          if w is not None:(dst/"decoder.safetensors").write_bytes(w)
+          print("PASS conditional gate and output-only candidate receipt verified")
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "metabolism-history/${GITHUB_RUN_ID}-expression/"
+          git commit -m "Archive R1.8.5 expression outcome ${GITHUB_RUN_ID}"
+          git push origin HEAD:refs/heads/janus/metabolism-history
+          test "$(git ls-remote origin refs/heads/janus/metabolism-history | cut -f1)" = "$(git rev-parse HEAD)"
+          echo 'PASS durable expression history verified'

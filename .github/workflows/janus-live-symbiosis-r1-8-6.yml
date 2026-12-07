@@ -1,0 +1,171 @@
+name: JANUS R1.8.6 - semantic expression alignment
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-8-6.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gateway-metabolism-history
+  cancel-in-progress: false
+jobs:
+  learn:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      report_sha: ${{ steps.exam.outputs.report_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require completed prior archive exam
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/Hawkar-usls/janus-gateway/actions/runs/47719384601 > prior.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open("prior.json"))
+          assert d["head_sha"]=="9eb2b9cf4dc289471bc984c4fd5f87cb1180e987" and d["status"]=="completed" and d["conclusion"]=="success"
+          print("PASS prior completed workflow identity verified")
+          PY
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: f40ae61237e1f97d73bd664dee13547f3361e2e6
+          path: brain
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 890a69e7b9abd8fd0886515490b4f237ada05dcf
+          path: original-model
+          sparse-checkout: |
+            models/gen0002
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install --disable-pip-version-check torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --disable-pip-version-check transformers==4.48.3 peft==0.13.2 safetensors==0.5.3 aiortc==1.14.0 aiohttp numpy==1.26.4
+      - name: Compare contrastive and ordinary output-only training
+        id: exam
+        env:
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          TOKENIZERS_PARALLELISM: 'false'
+          OMP_NUM_THREADS: '4'
+        run: |
+          export PYTHONPATH="$PWD/brain"
+          export HISTORY_COMMIT="$(git -C history rev-parse HEAD)"
+          test -f prior.json
+          python -m py_compile janus_integration/gateway_r186_alignment.py
+          python janus_integration/gateway_r186_alignment.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r186-alignment-evidence
+          path: |
+            r186-report.json
+            r186-candidates/*.safetensors
+          if-no-files-found: error
+          retention-days: 30
+  archive:
+    needs: learn
+    if: github.ref == 'refs/heads/janus-live-symbiosis-r1' && github.event_name == 'push' && github.run_attempt == 1
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+      - uses: actions/download-artifact@v4
+        with:
+          name: r186-alignment-evidence
+          path: ${{ runner.temp }}/r186
+      - name: Recompute selection and exam outcomes; archive every candidate
+        working-directory: history
+        env:
+          REPORT_SHA: ${{ needs.learn.outputs.report_sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,math,os,struct,unicodedata
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def norm(s):return unicodedata.normalize("NFC",s.strip().casefold())
+          def read(p,limit):
+              assert p.is_file() and not p.is_symlink() and 0<p.stat().st_size<=limit
+              return p.read_bytes()
+          src=Path(os.environ["RUNNER_TEMP"])/"r186"
+          raw=read(src/"r186-report.json",262144);assert sha(raw)==os.environ["REPORT_SHA"]
+          d=json.loads(raw)
+          assert d["schema"]=="janus.gateway.r186.alignment.v1" and d["run"]==os.environ["GITHUB_RUN_ID"] and d["head"]==os.environ["GITHUB_SHA"] and d["attempt"]=="1"
+          assert d["production_authority"] is False and d["provider_compute_calls"]==0 and d["rank"]==8 and d["hidden_size"]==896
+          paths=["47719384601-expression/report.json","47719091126-decoding.json","47717577027-candidate/report.json"]
+          old=[read(Path("metabolism-history")/p,131072) for p in paths]
+          assert d["history_sha256"]==[sha(x) for x in old]
+          prev,diag,parent=map(json.loads,old)
+          assert prev["decision"]=="HOLD_NO_PROVEN_GAIN" and d["parent_adapter_tensor_sha256"]==parent["candidate_adapter_tensor_sha256"] and d["base_parameter_sha256"]==parent["base_parameter_sha256"]
+          selected=[x["id"] for x in diag["rows"] if not x["free_correct"] and x["forced_mean_correct"] and x["forced_sum_correct"]][:8]
+          assert d["source_ids"]==selected and d["training_count"]==len(selected)+4 and 3<=d["contrast_count"]<=len(selected)
+          def validate(rows,n):
+              assert len(rows)==n and len({r["id"] for r in rows})==n
+              for r in rows:
+                  assert r["exact_pass"]==(norm(r["raw"])==norm(r["expected"]))
+                  assert type(r["first_rank"]) is int and r["first_rank"]>=1
+                  assert math.isfinite(r["first_logit_margin"]) and r["first_logit_margin"]<=0
+                  assert 0<=r["tokens"]<=16 and math.isfinite(r["cpu_s"]) and r["cpu_s"]>=0
+          def stat(rows,n):
+              return {"target_correct":sum(r["exact_pass"] for r in rows[:n]),"protected_correct":sum(r["exact_pass"] for r in rows[n:]),"mean_first_rank":sum(r["first_rank"] for r in rows[:n])/n,"mean_first_margin":sum(r["first_logit_margin"] for r in rows[:n])/n,"cpu_s":sum(r["cpu_s"] for r in rows),"tokens":sum(r["tokens"] for r in rows)}
+          def reg(a,b):
+              assert [(r["id"],r["prompt_sha256"],r["expected"]) for r in a]==[(r["id"],r["prompt_sha256"],r["expected"]) for r in b]
+              return sum(x["exact_pass"] and not y["exact_pass"] for x,y in zip(a,b))
+          v=d["validation_baseline"];validate(v,6)
+          assert [(r["name"],r["lr"],r["contrast_weight"]) for r in d["candidates"]]==[("ce-low",.0005,0.),("ce-high",.003,0.),("contrast-high",.003,1.)]
+          files={}
+          for c in d["candidates"]:
+              validate(c["validation"],6)
+              assert c["metrics"]==stat(c["validation"],4) and c["validation_regressions"]==reg(v,c["validation"])
+              assert c["steps"]==len(c["losses"])==3*d["training_count"] and all(math.isfinite(x) for x in c["losses"])
+              w=read(src/"r186-candidates"/(c["name"]+".safetensors"),1048576);assert sha(w)==c["weights_sha256"]
+              n=struct.unpack("<Q",w[:8])[0];assert 0<n<=65536 and n+8<len(w)
+              ts={k:t for k,t in json.loads(w[8:8+n]).items() if k!="__metadata__"}
+              assert set(ts)=={"a.weight","b.weight"} and ts["a.weight"]["shape"]==[8,896] and ts["b.weight"]["shape"]==[896,8]
+              assert all(0<=t["data_offsets"][0]<t["data_offsets"][1]<=len(w)-8-n for t in ts.values())
+              files[c["name"]+".safetensors"]=w
+          assert len({sha(w) for w in files.values()})==3
+          c=min(d["candidates"],key=lambda r:(r["validation_regressions"],-r["metrics"]["target_correct"],r["metrics"]["mean_first_rank"],r["name"]))
+          eligible=c["validation_regressions"]==0 and c["metrics"]["target_correct"]>stat(v,4)["target_correct"]
+          assert d["finalist"]==c["name"] and d["validation_gate"]==eligible
+          a,b=d["baseline"],d["candidate"];validate(a,18);validate(b,18)
+          assert not {r["prompt_sha256"] for r in v}&{r["prompt_sha256"] for r in a}
+          def finalstat(rows):
+              s=stat(rows,12);s.update(transfer_correct=sum(r["exact_pass"] for r in rows[:8]),novel_correct=sum(r["exact_pass"] for r in rows[8:12]));return s
+          x,y=finalstat(a),finalstat(b);r=reg(a,b)
+          assert d["metrics"]=={"baseline":x,"candidate":y,"regressions":r}
+          gate=eligible and y["transfer_correct"]>x["transfer_correct"] and y["novel_correct"]>=x["novel_correct"] and r==0
+          assert d["decision"]==("CANDIDATE_REVIEW" if gate else "HOLD_NO_PROVEN_GAIN")
+          dst=Path("metabolism-history")/(d["run"]+"-alignment");dst.mkdir(exist_ok=False)
+          for name,data in {"report.json":raw,**files}.items():
+              with (dst/name).open("xb") as f:f.write(data)
+          print("PASS selection, outcomes and all candidate bytes validated")
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "metabolism-history/${GITHUB_RUN_ID}-alignment/"
+          git commit -m "Archive R1.8.6 alignment outcomes ${GITHUB_RUN_ID}"
+          git push origin HEAD:refs/heads/janus/metabolism-history
+          test "$(git ls-remote origin refs/heads/janus/metabolism-history | cut -f1)" = "$(git rev-parse HEAD)"
+          echo 'PASS durable alignment history verified'

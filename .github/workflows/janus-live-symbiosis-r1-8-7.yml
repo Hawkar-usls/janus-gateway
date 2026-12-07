@@ -1,0 +1,178 @@
+name: JANUS R1.8.7 - semantic generalization
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-8-7.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gateway-metabolism-history
+  cancel-in-progress: false
+jobs:
+  learn:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      report_sha: ${{ steps.exam.outputs.report_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require completed prior archive exam
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/Hawkar-usls/janus-gateway/actions/runs/47795382007 > prior.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open("prior.json"))
+          assert d["head_sha"]=="22d387f3040405d66e766bb752c19e77068da0e4" and d["status"]=="completed" and d["conclusion"]=="success"
+          print("PASS prior completed workflow identity verified")
+          PY
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: f40ae61237e1f97d73bd664dee13547f3361e2e6
+          path: brain
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 890a69e7b9abd8fd0886515490b4f237ada05dcf
+          path: original-model
+          sparse-checkout: |
+            models/gen0002
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install --disable-pip-version-check torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --disable-pip-version-check transformers==4.48.3 peft==0.13.2 safetensors==0.5.3 aiortc==1.14.0 aiohttp numpy==1.26.4
+      - name: Compare protected continuation strategies on disjoint lemmas
+        id: exam
+        env:
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          TOKENIZERS_PARALLELISM: 'false'
+          OMP_NUM_THREADS: '4'
+        run: |
+          export PYTHONPATH="$PWD/brain"
+          export HISTORY_COMMIT="$(git -C history rev-parse HEAD)"
+          test -f prior.json
+          python -m py_compile janus_integration/gateway_r187_generalization.py
+          python janus_integration/gateway_r187_generalization.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r187-generalization-evidence
+          path: |
+            r187-report.json
+            r187-candidates/*.safetensors
+          if-no-files-found: error
+          retention-days: 30
+  archive:
+    needs: learn
+    if: github.ref == 'refs/heads/janus-live-symbiosis-r1' && github.event_name == 'push' && github.run_attempt == 1
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+      - uses: actions/download-artifact@v4
+        with:
+          name: r187-generalization-evidence
+          path: ${{ runner.temp }}/r187
+      - name: Verify lineage, disjoint splits, selection and outcomes
+        working-directory: history
+        env:
+          REPORT_SHA: ${{ needs.learn.outputs.report_sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,math,os,struct,unicodedata
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def norm(s):return unicodedata.normalize("NFC",s.strip().casefold())
+          def read(p,limit):
+              assert p.is_file() and not p.is_symlink() and 0<p.stat().st_size<=limit
+              return p.read_bytes()
+          src=Path(os.environ["RUNNER_TEMP"])/"r187"
+          raw=read(src/"r187-report.json",262144);assert sha(raw)==os.environ["REPORT_SHA"]
+          d=json.loads(raw)
+          assert d["schema"]=="janus.gateway.r187.generalization.v1" and d["run"]==os.environ["GITHUB_RUN_ID"] and d["head"]==os.environ["GITHUB_SHA"] and d["attempt"]=="1"
+          assert d["production_authority"] is False and d["provider_compute_calls"]==0
+          p=Path("metabolism-history/47795382007-alignment")
+          old=read(p/"report.json",262144);q=json.loads(old)
+          prev=read(Path("metabolism-history/47717577027-candidate/report.json"),131072);z=json.loads(prev)
+          assert sha(old)==d["prior_report_sha256"] and sha(prev)==d["parent_report_sha256"]
+          assert q["decision"]=="HOLD_NO_PROVEN_GAIN" and q["finalist"]=="ce-low" and q["validation_gate"] is False
+          assert d["held_decoder_sha256"]==sha(read(p/"ce-low.safetensors",1048576))==next(c["weights_sha256"] for c in q["candidates"] if c["name"]=="ce-low")
+          assert d["parent_adapter_tensor_sha256"]==z["candidate_adapter_tensor_sha256"] and d["base_parameter_sha256"]==z["base_parameter_sha256"]
+          assert d["splits"]=={"train":["bowl","current","draft","fan","port","root"],"validation":["branch","lead","pitch"],"test":["file","mint","palm","sole"]}
+          train=set(d["training_prompt_sha256"]);assert len(train)==31
+          def validate(rows,n):
+              assert len(rows)==n and len({r["id"] for r in rows})==n
+              for r in rows:
+                  assert r["exact_pass"]==(norm(r["raw"])==norm(r["expected"]))
+                  assert type(r["first_rank"]) is int and r["first_rank"]>=1
+                  assert math.isfinite(r["first_logit_margin"]) and r["first_logit_margin"]<=0
+                  assert 0<=r["tokens"]<=16 and math.isfinite(r["cpu_s"]) and r["cpu_s"]>=0
+          def reg(a,b):
+              assert [(r["id"],r["prompt_sha256"],r["expected"]) for r in a]==[(r["id"],r["prompt_sha256"],r["expected"]) for r in b]
+              return sum(x["exact_pass"] and not y["exact_pass"] for x,y in zip(a,b))
+          def count(rows):return sum(r["exact_pass"] for r in rows)
+          def stat(rows,n):
+              return {"target_correct":count(rows[:n]),"protected_correct":count(rows[n:]),"mean_first_rank":sum(r["first_rank"] for r in rows[:n])/n,"mean_first_margin":sum(r["first_logit_margin"] for r in rows[:n])/n,"cpu_s":sum(r["cpu_s"] for r in rows),"tokens":sum(r["tokens"] for r in rows)}
+          v,u,g=d["validation_base"],d["validation_parent"],d["guard_parent"]
+          validate(v,6);validate(u,6);validate(g,9);reg(v,u)
+          assert {r["id"].split("-")[1] for r in v}==set(d["splits"]["validation"])
+          assert [(c["name"],c["lr"]) for c in d["candidates"]]==[("gentle",.0002),("moderate",.0005)]
+          files={}
+          for c in d["candidates"]:
+              validate(c["validation"],6);validate(c["guard"],9)
+              assert c["guard_regressions"]==reg(g,c["guard"]) and c["validation_regressions"]==reg(u,c["validation"])
+              assert c["validation_correct"]==count(c["validation"]) and c["validation_mean_rank"]==sum(r["first_rank"] for r in c["validation"])/6
+              assert c["steps"]==len(c["losses"])==62 and all(math.isfinite(x) for x in c["losses"])
+              w=read(src/"r187-candidates"/(c["name"]+".safetensors"),1048576);assert sha(w)==c["weights_sha256"]
+              n=struct.unpack("<Q",w[:8])[0];assert 0<n<=65536 and n+8<len(w)
+              ts={k:t for k,t in json.loads(w[8:8+n]).items() if k!="__metadata__"}
+              assert set(ts)=={"a.weight","b.weight"} and ts["a.weight"]["shape"]==[8,896] and ts["b.weight"]["shape"]==[896,8]
+              assert all(0<=t["data_offsets"][0]<t["data_offsets"][1]<=len(w)-8-n for t in ts.values())
+              files[c["name"]+".safetensors"]=w
+          assert len({sha(w) for w in files.values()})==2
+          chosen=min(d["candidates"],key=lambda c:(c["guard_regressions"]+c["validation_regressions"],-c["validation_correct"],c["validation_mean_rank"],c["name"]))
+          vg=chosen["guard_regressions"]==chosen["validation_regressions"]==0 and chosen["validation_correct"]>max(count(u),count(v))
+          assert d["finalist"]==chosen["name"] and d["validation_gate"]==vg
+          a,b,c=d["baseline"],d["research_parent"],d["candidate"]
+          for x in (a,b,c):validate(x,17)
+          assert {r["id"].split("-")[1] for r in a[:8]}==set(d["splits"]["test"])
+          assert not train&{r["prompt_sha256"] for r in v+a} and not {r["prompt_sha256"] for r in v}&{r["prompt_sha256"] for r in a}
+          assert [(r["id"],r["prompt_sha256"]) for r in b[8:]]==[(r["id"],r["prompt_sha256"]) for r in g]
+          sa,sb,sc=[stat(x,8) for x in (a,b,c)];r0,r1=reg(a,c),reg(b,c)
+          assert d["metrics"]=={"baseline":sa,"research_parent":sb,"candidate":sc,"regressions_vs_base":r0,"regressions_vs_parent":r1}
+          gate=vg and sc["target_correct"]>max(sa["target_correct"],sb["target_correct"]) and r0==r1==0
+          assert d["decision"]==("CANDIDATE_REVIEW" if gate else "HOLD_NO_PROVEN_GAIN")
+          dst=Path("metabolism-history")/(d["run"]+"-generalization");dst.mkdir(exist_ok=False)
+          for name,data in {"report.json":raw,**files}.items():
+              with (dst/name).open("xb") as f:f.write(data)
+          print("PASS lineage and generalization outcomes recomputed")
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "metabolism-history/${GITHUB_RUN_ID}-generalization/"
+          git commit -m "Archive R1.8.7 generalization outcomes ${GITHUB_RUN_ID}"
+          git push origin HEAD:refs/heads/janus/metabolism-history
+          test "$(git ls-remote origin refs/heads/janus/metabolism-history | cut -f1)" = "$(git rev-parse HEAD)"
+          echo 'PASS durable generalization history verified'

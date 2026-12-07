@@ -1,0 +1,209 @@
+name: JANUS R1.8.8 - evidence-grounded memory assimilation
+on:
+  push:
+    branches: [janus-live-symbiosis-r1]
+    paths: ['.github/workflows/janus-live-symbiosis-r1-8-8.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gateway-metabolism-history
+  cancel-in-progress: false
+jobs:
+  learn:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      report_sha: ${{ steps.exam.outputs.report_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require completed prior archive exam
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/Hawkar-usls/janus-gateway/actions/runs/47801668519 > prior.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open("prior.json"))
+          assert d["head_sha"]=="8c7a4c185cec9f2acaca1ec9faf6800cbe0d690d" and d["status"]=="completed" and d["conclusion"]=="success"
+          print("PASS prior completed workflow identity verified")
+          PY
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: f40ae61237e1f97d73bd664dee13547f3361e2e6
+          path: brain
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hawkar-usls/Janus-Demiurge
+          ref: 890a69e7b9abd8fd0886515490b4f237ada05dcf
+          path: original-model
+          sparse-checkout: |
+            models/gen0002
+          persist-credentials: false
+      - name: Fetch exact read-only registry source snapshots
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p memory
+          gh api 'repos/Hawkar-usls/janus-meta-registry/contents/data/SWARM_INTELLIGENCE_R2_3B.json?ref=872aa5c46006a427ece7c143baa34c8d9b6ddd40' --jq .content | base64 -d > memory/SWARM.json
+          gh api 'repos/Hawkar-usls/janus-meta-registry/contents/EYE/generated/EYE-TRAINING-RECEIPT.json?ref=de7b678e22da6f3485bff71b67ced79928c50aad' --jq .content | base64 -d > memory/EYE.json
+          gh api 'repos/Hawkar-usls/janus-meta-registry/contents/assets/hrain-full-memory/manifest.json?ref=5f4b458cda5f9bb90d70c24393ea5138512872f2' --jq .content | base64 -d > memory/HRAIN.json
+          gh api 'repos/Hawkar-usls/janus-meta-registry/contents/data/FLOW_R2_5_EXPLORATION_HOMEOSTASIS_RECEIPT.json?ref=7df0b3cbbb520fb497920820120cd94b7718747e' --jq .content | base64 -d > memory/FLOW.json
+          gh api 'repos/Hawkar-usls/janus-meta-registry/contents/data/autonomy_loop/CHECKPOINT.json?ref=daf1bc3b2c75358fe1584722dab06b8c2d582eff' --jq .content | base64 -d > memory/HOME.json
+          gh api 'repos/Hawkar-usls/janus-meta-registry/contents/data/JANUS_GATEWAY_R1_8_7_CROSS_MODULE_AUDIT.json?ref=b4c817fe65b75b1a33002ba97b27e1b6b76ac881' --jq .content | base64 -d > memory/AUDIT.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install --disable-pip-version-check torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --disable-pip-version-check transformers==4.48.3 peft==0.13.2 safetensors==0.5.3 aiortc==1.14.0 aiohttp numpy==1.26.4
+      - name: Train on source-bound memory and test closed-book recall
+        id: exam
+        env:
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          TOKENIZERS_PARALLELISM: 'false'
+          OMP_NUM_THREADS: '4'
+        run: |
+          export PYTHONPATH="$PWD/brain"
+          export HISTORY_COMMIT="$(git -C history rev-parse HEAD)"
+          test -f prior.json
+          python -m py_compile janus_integration/gateway_r188_memory.py
+          python janus_integration/gateway_r188_memory.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r188-memory-evidence
+          path: |
+            r188-report.json
+            r188-decoder.safetensors
+          if-no-files-found: error
+          retention-days: 30
+  archive:
+    needs: learn
+    if: github.ref == 'refs/heads/janus-live-symbiosis-r1' && github.event_name == 'push' && github.run_attempt == 1
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: janus/metabolism-history
+          path: history
+      - name: Fetch exact read-only registry source snapshots
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p memory
+          gh api 'repos/Hawkar-usls/janus-meta-registry/contents/data/SWARM_INTELLIGENCE_R2_3B.json?ref=872aa5c46006a427ece7c143baa34c8d9b6ddd40' --jq .content | base64 -d > memory/SWARM.json
+          gh api 'repos/Hawkar-usls/janus-meta-registry/contents/EYE/generated/EYE-TRAINING-RECEIPT.json?ref=de7b678e22da6f3485bff71b67ced79928c50aad' --jq .content | base64 -d > memory/EYE.json
+          gh api 'repos/Hawkar-usls/janus-meta-registry/contents/assets/hrain-full-memory/manifest.json?ref=5f4b458cda5f9bb90d70c24393ea5138512872f2' --jq .content | base64 -d > memory/HRAIN.json
+          gh api 'repos/Hawkar-usls/janus-meta-registry/contents/data/FLOW_R2_5_EXPLORATION_HOMEOSTASIS_RECEIPT.json?ref=7df0b3cbbb520fb497920820120cd94b7718747e' --jq .content | base64 -d > memory/FLOW.json
+          gh api 'repos/Hawkar-usls/janus-meta-registry/contents/data/autonomy_loop/CHECKPOINT.json?ref=daf1bc3b2c75358fe1584722dab06b8c2d582eff' --jq .content | base64 -d > memory/HOME.json
+          gh api 'repos/Hawkar-usls/janus-meta-registry/contents/data/JANUS_GATEWAY_R1_8_7_CROSS_MODULE_AUDIT.json?ref=b4c817fe65b75b1a33002ba97b27e1b6b76ac881' --jq .content | base64 -d > memory/AUDIT.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: r188-memory-evidence
+          path: ${{ runner.temp }}/r188
+      - name: Recompute source facts, measured outcomes and archive candidate
+        working-directory: history
+        env:
+          REPORT_SHA: ${{ needs.learn.outputs.report_sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,math,os,struct,unicodedata
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def norm(s):return unicodedata.normalize("NFC",s.strip().casefold())
+          def read(p,limit):
+              assert p.is_file() and not p.is_symlink() and 0<p.stat().st_size<=limit
+              return p.read_bytes()
+          src=Path(os.environ["RUNNER_TEMP"])/"r188"
+          raw=read(src/"r188-report.json",262144);assert sha(raw)==os.environ["REPORT_SHA"]
+          d=json.loads(raw)
+          assert d["schema"]=="janus.gateway.r188.memory.v1" and d["run"]==os.environ["GITHUB_RUN_ID"] and d["head"]==os.environ["GITHUB_SHA"] and d["attempt"]=="1"
+          assert d["production_authority"] is False and d["provider_compute_calls"]==0
+          paths=["47801668519-generalization/report.json","47795382007-alignment/report.json","47717577027-candidate/report.json"]
+          old=[read(Path("metabolism-history")/p,262144) for p in paths]
+          assert d["history_sha256"]==[sha(x) for x in old]
+          prior,alignment,parent=map(json.loads,old)
+          assert prior["decision"]=="HOLD_NO_PROVEN_GAIN" and prior["finalist"]=="gentle"
+          assert d["parent_decoder_sha256"]==sha(read(Path("metabolism-history/47801668519-generalization/gentle.safetensors"),1048576))==next(c["weights_sha256"] for c in prior["candidates"] if c["name"]=="gentle")
+          assert d["parent_adapter_tensor_sha256"]==parent["candidate_adapter_tensor_sha256"] and d["base_parameter_sha256"]==parent["base_parameter_sha256"]
+          expected={"SWARM":["872aa5c46006a427ece7c143baa34c8d9b6ddd40","data/SWARM_INTELLIGENCE_R2_3B.json"],"EYE":["de7b678e22da6f3485bff71b67ced79928c50aad","EYE/generated/EYE-TRAINING-RECEIPT.json"],"HRAIN":["5f4b458cda5f9bb90d70c24393ea5138512872f2","assets/hrain-full-memory/manifest.json"],"FLOW":["7df0b3cbbb520fb497920820120cd94b7718747e","data/FLOW_R2_5_EXPLORATION_HOMEOSTASIS_RECEIPT.json"],"HOME":["daf1bc3b2c75358fe1584722dab06b8c2d582eff","data/autonomy_loop/CHECKPOINT.json"],"AUDIT":["b4c817fe65b75b1a33002ba97b27e1b6b76ac881","data/JANUS_GATEWAY_R1_8_7_CROSS_MODULE_AUDIT.json"]}
+          docs={}
+          assert set(d["sources"])==set(expected)
+          for name,(commit,path) in expected.items():
+              r=d["sources"][name];assert r["commit"]==commit and r["path"]==path
+              x=read(Path("../memory")/(name+".json"),2*1024*1024)
+              assert r["sha256"]==sha(x) and r["blob"]==hashlib.sha1(b"blob "+str(len(x)).encode()+b"\0"+x).hexdigest()
+              docs[name]=json.loads(x)
+          def field(obj,path):
+              for key in path.split("."):obj=obj[key]
+              return obj
+          assert len(d["facts"])==8 and len(d["held_facts"])==4
+          assert {r["source"] for r in d["facts"]}=={"SWARM","EYE","HRAIN"} and {r["source"] for r in d["held_facts"]}=={"FLOW","HOME"}
+          for r in d["facts"]:assert type(r["value"]) is int and r["value"]==field(docs[r["source"]],r["path"])
+          for r in d["held_facts"]:assert r["value"]==str(field(docs[r["source"]],r["path"]))
+          sets=[set(d[k]) for k in ("training_prompt_sha256","closed_prompt_sha256","novel_prompt_sha256")]
+          assert [len(s) for s in sets]==[28,17,7] and len(set.union(*sets))==52
+          assert len(d["losses"])==84 and all(math.isfinite(v) for v in d["losses"])
+          assert math.isfinite(d["training_cpu_s"]) and d["training_cpu_s"]>=0
+          def validate(rows,n,ids):
+              assert len(rows)==n and len({r["id"] for r in rows})==n
+              for r in rows:
+                  assert r["exact_pass"]==(norm(r["raw"])==norm(r["expected"]))
+                  assert 0<=r["tokens"]<=16 and math.isfinite(r["cpu_s"]) and r["cpu_s"]>=0
+              assert [r["prompt_sha256"] for r in rows]==ids
+          def stats(rows,n):
+              return {"correct":sum(r["exact_pass"] for r in rows[:n]),"protected_correct":sum(r["exact_pass"] for r in rows[n:]),"cpu_s":sum(r["cpu_s"] for r in rows),"tokens":sum(r["tokens"] for r in rows)}
+          def reg(a,b):
+              assert [(r["id"],r["expected"],r["prompt_sha256"]) for r in a]==[(r["id"],r["expected"],r["prompt_sha256"]) for r in b]
+              return sum(x["exact_pass"] and not y["exact_pass"] for x,y in zip(a,b))
+          def ns(rows):return {"extraction":sum(r["exact_pass"] for r in rows[:4]),"reasoning":sum(r["exact_pass"] for r in rows[4:5]),"abstention":sum(r["exact_pass"] for r in rows[5:])}
+          a,b,g,c=[d["closed"][k] for k in ("base","ce_low","gentle","candidate")]
+          for rows in (a,b,g,c):
+              validate(rows,17,d["closed_prompt_sha256"])
+              assert [(r["id"],r["expected"]) for r in rows[:8]]==[("recall-"+r["id"],str(r["value"])) for r in d["facts"]]
+          ne,nc=[d["evidence"][k] for k in ("gentle","candidate")]
+          for rows in (ne,nc):
+              validate(rows,7,d["novel_prompt_sha256"])
+              assert [(r["id"],r["expected"]) for r in rows[:4]]==[(r["id"],r["value"]) for r in d["held_facts"]]
+              assert rows[4]["expected"]==str(docs["FLOW"]["exam"]["planned_runs"]//docs["FLOW"]["exam"]["paired_instances_per_price"])
+              assert [r["expected"] for r in rows[5:]]==["UNKNOWN","UNKNOWN"]
+          sa,sb,sg,sc=[stats(r,8) for r in (a,b,g,c)]
+          r0,r1,r2=reg(a,c),reg(b,c),reg(g,c)
+          assert d["metrics"]=={"base":sa,"ce_low":sb,"gentle":sg,"candidate":sc,"regressions":[r0,r1,r2],"evidence_gentle":ns(ne),"evidence_candidate":ns(nc),"evidence_regressions":reg(ne,nc),"retrieval_lookup":4}
+          gate=sc["correct"]>max(sa["correct"],sb["correct"],sg["correct"]) and r0==r1==r2==0 and reg(ne,nc)==0
+          assert d["decision"]==("MEMORY_CANDIDATE_REVIEW" if gate else "HOLD_NO_PROVEN_GAIN")
+          w=read(src/"r188-decoder.safetensors",1048576);assert sha(w)==d["decoder_sha256"]
+          n=struct.unpack("<Q",w[:8])[0];assert 0<n<=65536 and n+8<len(w)
+          ts={k:t for k,t in json.loads(w[8:8+n]).items() if k!="__metadata__"}
+          assert set(ts)=={"a.weight","b.weight"} and ts["a.weight"]["shape"]==[8,896] and ts["b.weight"]["shape"]==[896,8]
+          assert all(0<=t["data_offsets"][0]<t["data_offsets"][1]<=len(w)-8-n for t in ts.values())
+          dst=Path("metabolism-history")/(d["run"]+"-memory");dst.mkdir(exist_ok=False)
+          for name,data in (("report.json",raw),("decoder.safetensors",w)):
+              with (dst/name).open("xb") as f:f.write(data)
+          print("PASS source provenance, recall and evidence metrics recomputed")
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "metabolism-history/${GITHUB_RUN_ID}-memory/"
+          git commit -m "Archive R1.8.8 memory assimilation ${GITHUB_RUN_ID}"
+          git push origin HEAD:refs/heads/janus/metabolism-history
+          test "$(git ls-remote origin refs/heads/janus/metabolism-history | cut -f1)" = "$(git rev-parse HEAD)"
+          echo 'PASS durable memory assimilation history verified'
